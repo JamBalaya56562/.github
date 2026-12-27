@@ -26,8 +26,8 @@ permissions:
 jobs:
   # As for the plan, a PR must come from the calling repository or from
   # someone with write access to it. Only a fork's PR has to be asked about.
-  # The others do not wait for this job, so that their branch is not merged
-  # and deleted before the checkout.
+  # The others do not wait for this job, so that their branch is less often
+  # merged and deleted before the checkout.
   authorize:
     name: Authorize the autofix
     if: >-

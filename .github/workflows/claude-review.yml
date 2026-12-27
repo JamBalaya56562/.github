@@ -7,7 +7,8 @@ name: Claude Review
 #
 # The first review covers the whole pull request. A later one covers what
 # changed since the last review that was posted, which its hidden marker
-# names, so a cancelled or failed run is made up for by the next one. A
+# names, so a cancelled or failed run is made up for by the next one, and has
+# one more reviewer, for the other users of what a fix changed. A
 # push that leaves the pull request's own changes as they were, such as a
 # rebase, starts no review.
 #
@@ -257,8 +258,7 @@ jobs:
 
             Step 1. Read the description and the whole diff yourself, in parts if it
             is long. If `since-last-review.diff` exists, read it too and review only
-            what it changes, along with what that breaks elsewhere in the pull
-            request.
+            what it changes, along with what that breaks elsewhere.
 
             Step 2. In one message, start one `reviewer` (Agent tool) for each
             viewpoint below, so that they run at the same time. Give each the paths
@@ -297,6 +297,13 @@ jobs:
                 change and did not get it; statements in the description, or in
                 ${{ inputs.rules }}, that the change now contradicts.
                 Read those documents; do not work from memory.
+             7. Only if `since-last-review.diff` exists: the other users of what it
+                changes. Name for this reviewer at most five locks, flags, counts,
+                helper functions or rules that it adds or changes, those with the most
+                users first, each with its place. The reviewer looks up every other user
+                of each in `pr-head/`, also where no diff touches it. Does that user
+                still do the right thing with what is there now? Does it need the same
+                change, and did not get it?
 
             Step 3. Collect the candidates and merge those with the same cause. Do not
             drop one because it is rare or looks hard to reach: that is the checker's
