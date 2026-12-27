@@ -1,13 +1,11 @@
 name: Dependabot auto-merge
 
-# Enables auto-merge (squash) on a Dependabot pull request whose highest
-# change is a patch or a minor; GitHub merges it once the ruleset's
-# required checks pass. A major waits for a person.
+# Enables auto-merge (squash) on every Dependabot pull request, majors
+# included; GitHub merges it once the ruleset's required checks pass, and
+# one that fails them stays open for a person.
 #
-# It runs on synchronize too: every ecosystem here is one grouped pull
-# request that Dependabot force-pushes as members change, and auto-merge
-# is not re-evaluated once on. A push that turns the group major turns
-# auto-merge off again.
+# It runs on synchronize too, for a pull request whose auto-merge was
+# turned off or could not be set up on the push before.
 #
 # Who sets up the merge decides whether it starts the push workflows.
 # A merge set up with GITHUB_TOKEN does not start them, so a caller's
@@ -43,12 +41,6 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Read the update
-        id: metadata
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Check for the bot's credentials
         id: bot
         if: github.repository != 'aletheia-works/.github'
@@ -73,15 +65,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Enable auto-merge
-        if: steps.metadata.outputs.update-type != 'version-update:semver-major'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: gh pr merge --auto --squash "$PR_URL"
-
-      - name: Disable auto-merge
-        if: steps.metadata.outputs.update-type == 'version-update:semver-major' && github.event.pull_request.auto_merge != null
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-        run: gh pr merge --disable-auto "$PR_URL"
