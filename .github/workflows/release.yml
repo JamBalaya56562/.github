@@ -47,7 +47,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           fetch-tags: true
@@ -71,9 +71,9 @@ jobs:
           fi
           messages="$(git log --format='%s%n%b' "$last..HEAD")"
           IFS=. read -r major minor patch <<< "${last#v}"
-          if printf '%s\n' "$messages" | grep -Eq '^[a-z]+(\([^)]*\))?!:|^BREAKING CHANGE:'; then
+          if grep -Eq '^[a-z]+(\([^)]*\))?!:|^BREAKING CHANGE:' <<< "$messages"; then
             next="v$((major + 1)).0.0"
-          elif printf '%s\n' "$messages" | grep -Eq '^feat(\([^)]*\))?:'; then
+          elif grep -Eq '^feat(\([^)]*\))?:' <<< "$messages"; then
             next="v$major.$((minor + 1)).0"
           else
             next="v$major.$minor.$((patch + 1))"
