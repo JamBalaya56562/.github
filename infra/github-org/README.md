@@ -39,7 +39,7 @@ workflow_call`). Each consumer repo calls them through a thin wrapper.
 |---|---|
 | `.github/workflows/terraform-plan.yml` | Reusable — `tofu plan` + PR comment |
 | `.github/workflows/terraform-apply.yml` | Reusable — `tofu apply` + auto-filed failure issue |
-| `.github/workflows/terraform-autofix.yml` | Reusable — `tofu fmt -recursive` and pushes fixes back to the PR branch |
+| `.github/workflows/terraform-autofix.yml` | Reusable — `tofu fmt -recursive` and pushes fixes back to the PR branch, for a PR from the calling repo or by someone with write access to it |
 | `.github/workflows/org-terraform-plan.yml` | Thin caller for this repo's `infra/github-org/` |
 | `.github/workflows/org-terraform-apply.yml` | Thin caller for this repo's `infra/github-org/` |
 | `.github/workflows/org-terraform-autofix.yml` | Thin caller — runs `terraform-autofix` against `infra/github-org/` |

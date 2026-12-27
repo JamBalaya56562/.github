@@ -5,8 +5,9 @@ name: Dotgithub Terraform Autofix
 # back to the PR branch. Format-only — does not touch state.
 
 on:
-  # `pull_request_target` so fork PRs see autofix run too — see
-  # org-terraform-autofix.yml for the full rationale.
+  # `pull_request_target` so a fork PR of someone with write access to
+  # this repo gets the autofix too — see org-terraform-autofix.yml for
+  # the full rationale.
   pull_request_target:
     paths:
       - 'infra/dotgithub/**'

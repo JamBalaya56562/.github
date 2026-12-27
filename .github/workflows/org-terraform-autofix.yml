@@ -8,7 +8,8 @@ name: Org Terraform Autofix
 # so vivarium and other org repos can reuse it.
 
 on:
-  # `pull_request_target` so fork PRs see autofix run too — `pull_request`
+  # `pull_request_target` so a fork PR of someone with write access to
+  # this repo gets the autofix too — `pull_request`
   # from a fork strips secrets (TF_TOKEN_GITHUB, used by the reusable
   # workflow to push fmt fixes back to the contributor's fork) and
   # downgrades GITHUB_TOKEN to read-only. See the security note in the

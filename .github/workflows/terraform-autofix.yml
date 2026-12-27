@@ -24,8 +24,40 @@ permissions:
   pull-requests: read
 
 jobs:
+  # As for the plan, a PR must come from the calling repository or from
+  # someone with write access to it. Only a fork's PR has to be asked about.
+  # The others do not wait for this job, so that their branch is not merged
+  # and deleted before the checkout.
+  authorize:
+    name: Authorize the autofix
+    if: >-
+      github.event.pull_request.head.repo &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      - name: Check who opened the PR
+        id: check
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          retries: 3
+          script: |
+            const username = context.payload.pull_request.user.login;
+            const { data } = await github.rest.repos.getCollaboratorPermissionLevel({ ...context.repo, username });
+            const allowed = ['admin', 'maintain', 'write'].includes(data.role_name);
+            if (!allowed) {
+              core.notice(`Skipping the autofix: ${username} has ${data.role_name} access, and a PR from a fork needs write access to run it.`);
+            }
+            core.setOutput('allowed', String(allowed));
+
   autofix:
     name: OpenTofu Autofix
+    needs: authorize
+    if: >-
+      !cancelled() &&
+      (github.event.pull_request.head.repo.full_name == github.repository ||
+       needs.authorize.outputs.allowed == 'true')
     runs-on: ubuntu-latest
     defaults:
       run:
