@@ -6,12 +6,12 @@ name: Claude Review
 # base branch has as well, or may have, is only counted there.
 #
 # The first review covers the whole pull request. A later one covers what
-# changed since the last review that was posted, which its hidden marker
-# names, so a cancelled or failed run is made up for by the next one, and has
-# one more reviewer, for the other users of what a fix changed. If that
-# version can no longer be fetched, the whole pull request is reviewed again. A
-# push that leaves the pull request's own changes as they were, such as a
-# rebase, starts no review.
+# changed since the last complete review that was posted, which its hidden
+# marker names. Failed, incomplete and usage-limited reviews do not advance
+# that starting point. Updates have one more reviewer for the other users of
+# what a fix changed. If the last reviewed version cannot be fetched, the
+# whole pull request is reviewed again. An unchanged patch compared with the
+# last complete review starts no review.
 #
 # Callers run it on pull_request_target so a pull request from a fork still
 # gets the CLAUDE_CODE_OAUTH_TOKEN secret. That is safe only because the job
@@ -110,11 +110,11 @@ jobs:
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews?per_page=100" |
             jq '[add // [] | .[]
               | select(.user.login == "github-actions[bot]") | .body // ""
-              | select(test("<!-- claude-review head=[0-9a-f]{40} -->"))]' > "$RUNNER_TEMP/reviews.json"
+              | select(test("\n<!-- claude-review (incomplete )?head=[0-9a-f]{40} -->\\s*$"))]' > "$RUNNER_TEMP/reviews.json"
           jq -r '.[] | split("\n<details><summary>About this run</summary>")[0]
             | "## Said in an earlier review\n\(.)\n"' "$RUNNER_TEMP/reviews.json" >> review-input/previous.md
 
-          last="$(jq -r '[.[] | scan("<!-- claude-review head=([0-9a-f]{40}) -->")[0]] | last // ""' \
+          last="$(jq -r '[.[] | scan("\n<!-- claude-review head=([0-9a-f]{40}) -->\\s*$")[0]] | last // ""' \
             "$RUNNER_TEMP/reviews.json")"
 
           scope=full
@@ -164,6 +164,8 @@ jobs:
 
       - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         id: claude
+        # Only the typed usage-limit classifier may turn a Claude failure green.
+        continue-on-error: true
         if: steps.input.outputs.scope != 'none'
         env:
           # The lead waits for its reviewers. In the background they could
@@ -269,7 +271,7 @@ jobs:
               what a review kept back it has only the number. It is empty the first
               time.
             - `review-input/since-last-review.diff` exists only when an earlier version
-              was reviewed. It is what changed since then in the pull request's files,
+              was completely reviewed. It is what changed since then in the pull request's files,
               after a rebase with the base branch's own changes to them. Those alone
               are in `review-input/base-changes.diff`, which is often empty and has a
               file that the pull request renames under its old name.
@@ -325,7 +327,7 @@ jobs:
                 did not get it?
 
             For viewpoint 7, make that list yourself and give it to its reviewer: at
-            most five things that the author changed since the last review, those with
+            most five things that the author changed since the last complete review, those with
             the most users first. A change that the author took back counts. Leave out
             what only came in from the base branch, as `base-changes.diff` shows it. If
             there are more than five, name in `summary` those left out.
@@ -385,11 +387,111 @@ jobs:
               be checked, with what the list for viewpoint 7 had no place for. The
               findings and the minor points stand apart from it.
 
+      - name: Classify Claude review outcome
+        id: classify
+        if: steps.input.outputs.scope != 'none'
+        env:
+          ACTION_OUTCOME: ${{ steps.claude.outcome }}
+          ACTION_CONCLUSION: ${{ steps.claude.outputs.conclusion }}
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+        shell: python3 -I {0}
+        run: |
+          import json, os, sys
+          from pathlib import Path
+
+          env = os.environ
+          # The pinned action writes this SDK stream even when its SDK throws,
+          # and exposes its path on failure when available. Accept only that
+          # file, never free-form model text, PR text, or raw error logs.
+          expected = Path(env["RUNNER_TEMP"]) / "claude-execution-output.json"
+          if not env["EXECUTION_FILE"] or Path(env["EXECUTION_FILE"]) != expected or expected.is_symlink():
+              sys.exit("Claude review did not provide the expected execution data")
+          try:
+              messages = json.loads(expected.read_text(encoding="utf-8"))
+          except (OSError, ValueError):
+              sys.exit("Claude review execution data could not be read")
+          if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+              sys.exit("Claude review execution data is invalid")
+          # The pinned action breaks on the first result and writes that exact
+          # stream. Trailing data is anomalous; do not infer a terminal 429
+          # from an earlier result.
+          result = messages[-1]
+          session = result.get("session_id")
+          if result.get("type") != "result":
+              sys.exit("Claude review did not produce a terminal result")
+          if not isinstance(session, str) or not session:
+              sys.exit("Claude review terminal result has no session ID")
+
+          def failed_usage():
+              # Only runtime metadata, never raw SDK messages, error text,
+              # candidate findings or unvalidated model names.
+              def number(value):
+                  return value if type(value) in (int, float) and 0 <= value < float("inf") else 0
+
+              usage = result.get("modelUsage")
+              usage = usage if isinstance(usage, dict) else {}
+              counts = [u for u in usage.values() if isinstance(u, dict)]
+              def tokens(key):
+                  return f"{sum(number(u.get(key)) for u in counts):,}"
+
+              rows = [
+                  ("Time", f"{number(result.get('duration_ms')) / 60000:.1f} min"),
+                  ("Turns of the lead", number(result.get("num_turns"))),
+                  ("Tokens in / cache written / cache read / out", " / ".join(
+                      map(tokens, ("inputTokens", "cacheCreationInputTokens", "cacheReadInputTokens", "outputTokens")))),
+                  ("Cost at API prices", f"${number(result.get('total_cost_usd')):.2f}"),
+                  ("Denied tool calls", len(result["permission_denials"]) if isinstance(result.get("permission_denials"), list) else 0),
+              ]
+              for key, value in rows:
+                  print(f"{key}: {value}")
+              with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write("\n### Uncompleted Claude run usage\n\n| | |\n|---|---|\n")
+                  summary.writelines(f"| {key} | {value} |\n" for key, value in rows)
+
+          if result.get("subtype") != "success":
+              failed_usage()
+              sys.exit("Claude review returned a non-success terminal result")
+
+          outcome, conclusion = env["ACTION_OUTCOME"], env["ACTION_CONCLUSION"]
+          if outcome in ("success", "failure") and result.get("is_error") is False:
+              if not isinstance(result.get("structured_output"), dict):
+                  failed_usage()
+                  sys.exit("Claude review did not return structured findings")
+              # Keep useful findings even when the action failed after
+              # producing them. The post step still fails and records only
+              # an incomplete history marker.
+              mode = "review" if outcome == conclusion == "success" else "review_failed"
+          elif (outcome == "failure" or (outcome == "success" and conclusion == "failure")) and conclusion != "success" and result.get("is_error") is True:
+              # SDKResultMessage.api_error_status is the final API status, and
+              # SDKAssistantMessage.error is a typed field, not assistant prose.
+              # A Claude subscription can report the latter without HTTP status.
+              # Never forgive a rate-limit warning, a subagent error, an earlier
+              # recovered error, or a different final HTTP error.
+              status = result.get("api_error_status")
+              last = next((m for m in reversed(messages[:-1]) if
+                           m.get("type") == "assistant" and m.get("session_id") == session and
+                           "parent_tool_use_id" in m and m["parent_tool_use_id"] is None and
+                           m.get("agent_id") is None), {})
+              quota = status == 429 or (status is None and last.get("error") == "rate_limit" and not last.get("aborted"))
+              failed_usage()
+              if not quota:
+                  sys.exit("Claude review failed for a reason other than a confirmed usage limit")
+              print("::warning::Claude usage or rate limit reached; review not completed.")
+              with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write("\n### Claude review skipped\n\nClaude usage or rate limit reached. This attempt did not complete a review.\n")
+              mode = "quota"
+          else:
+              failed_usage()
+              sys.exit("Claude review action and terminal result did not report a successful review")
+          with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"mode={mode}\n")
+
       - name: Post the review
-        if: ${{ !cancelled() && steps.claude.outputs.execution_file != '' }}
+        if: steps.classify.outputs.mode != ''
         env:
           GH_TOKEN: ${{ github.token }}
           EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          MODE: ${{ steps.classify.outputs.mode }}
           SCOPE: ${{ steps.input.outputs.scope }}
           NUMBER: ${{ github.event.pull_request.number }}
           HEAD: ${{ github.event.pull_request.head.sha }}
@@ -399,17 +501,40 @@ jobs:
           import collections, json, os, re, subprocess, sys
 
           env = os.environ
-          messages = json.load(open(env["EXECUTION_FILE"]))
-          run = next((m for m in reversed(messages) if m.get("type") == "result"), None)
-          if run is None:
-              sys.exit("The run ended without a result")
+          mode = env["MODE"]
+
+          def submit(review):
+              return subprocess.run(
+                  ["gh", "api", f"repos/{env['GITHUB_REPOSITORY']}/pulls/{env['NUMBER']}/reviews", "--input", "-", "--silent"],
+                  input=json.dumps(review), text=True).returncode
+
+          if mode == "quota":
+              # A historical notice about this attempt, not a claim about other
+              # reviews of the head. The run link distinguishes separate attempts.
+              # No reviewed-head marker; a failed notice post stays red.
+              run_url = f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}/attempts/{env['GITHUB_RUN_ATTEMPT']}"
+              if submit({"commit_id": env["HEAD"], "event": "COMMENT", "body":
+                         "### Claude review skipped\n\nClaude usage or rate limit reached in "
+                         f"[this review attempt]({run_url}) for {env['HEAD']}. "
+                         "This attempt did not complete a review of this head. Re-run when usage is "
+                         "available. Earlier findings, if any, remain until addressed.",
+                         "comments": []}):
+                  sys.exit("GitHub did not take the usage-limit notice")
+              sys.exit(0)
+          if mode not in ("review", "review_failed"):
+              sys.exit("Unexpected Claude review mode")
+
+          with open(env["EXECUTION_FILE"], encoding="utf-8") as f:
+              messages = json.load(f)
+          run = messages[-1]
+          out = run["structured_output"]
+          complete = out["complete"] and mode == "review"
 
           agents = collections.Counter(
               block["input"].get("subagent_type", "?")
               for m in messages if m.get("type") == "assistant" and not m.get("parent_tool_use_id")
               for block in m["message"]["content"]
               if block.get("type") == "tool_use" and block["name"] in ("Agent", "Task"))
-          out = run.get("structured_output")
           # A gap in a protection that the base branch has too is open in what
           # people use now. Everyone can read the review, the log and the summary,
           # so none of them says more than how many there are. What the checker
@@ -417,7 +542,7 @@ jobs:
           def shown_to_all(e):
               return e.get("protection") == "none" or (
                   e.get("protection") == "new" and e.get("verdict") != "pre-existing")
-          lists = {name: out[name] if out else [] for name in ("findings", "minor", "dropped")}
+          lists = {name: out[name] for name in ("findings", "minor", "dropped")}
           # What is worse than on the base is no minor point, wherever it was put.
           lists["findings"] = lists["findings"] + [
               {**m, "title": "Worse than on the base", "body": m["text"], "verdict": "confirmed"}
@@ -437,8 +562,8 @@ jobs:
               ("Time", f"{run['duration_ms'] / 60000:.1f} min"),
               ("Turns of the lead", run["num_turns"]),
               ("Reviewers / checkers", f"{agents['reviewer']} / {agents['checker']}"),
-              ("Everything read and checked", ("yes" if out["complete"] else "no") if out else "unknown"),
-              ("Candidates checked / entries returned", f"{out['checked']} / {sum(map(len, lists.values()))}" if out else "unknown"),
+              ("Everything read and checked", "yes" if out["complete"] else "no"),
+              ("Candidates checked / entries returned", f"{out['checked']} / {sum(map(len, lists.values()))}"),
               ("Findings posted", len(kept)),
               ("Minor points listed", len(minor)),
               ("Candidates dropped", f"{len(dropped)} (" + ", ".join(
@@ -462,8 +587,6 @@ jobs:
               if dropped:
                   f.write("\n### Dropped candidates\n\n| File | Claim | Verdict | Reason |\n|---|---|---|---|\n")
                   f.writelines(f"| {cell(d['path'])} | {cell(d['claim'])} | {d['verdict']} | {cell(d['reason'])} |\n" for d in dropped)
-          if not out or run.get("is_error"):
-              sys.exit("The run returned no review")
 
           # The lines GitHub takes an inline comment on: those the diff shows.
           shown, path, line = set(), None, 0
@@ -490,6 +613,8 @@ jobs:
                   "The summary is left out, as something is kept back that it could give away.\n"))
               if not out["complete"]:
                   body += "\nThis review is not complete: a part was not read or not checked.\n"
+              if mode == "review_failed":
+                  body += "\nThe action failed after returning a result. This head is not marked reviewed.\n"
               if gaps:
                   body += (
                       f"\nKept back: {gaps} possible gap{'s' * (gaps != 1)} in protections that the base branch has as well, or may have. "
@@ -498,7 +623,9 @@ jobs:
                       + (f"what changed since {env['LAST']}" if env["SCOPE"] == "update" else "the whole pull request")
                       + " on your own machine, and do not write about them in public before the fix.\n")
               elif not kept:
-                  body += "\nNo new defect found.\n" if hidden else "\nNo defect found.\n"
+                  body += "\nNo new defect was reported by this attempt. Earlier findings, if any, remain until addressed.\n"
+                  if not complete:
+                      body += "This is not a completed review.\n"
               for f in rest:
                   body += f"\n---\n\n`{f['path']}:{f['line']}` {text_of(f)}\n"
               if minor:
@@ -506,14 +633,15 @@ jobs:
               for m in minor:
                   body += f"- `{flat(m['path'])}:{m['line']}` {clean(flat(m['text']))}\n"
               body += f"\n<details><summary>About this run</summary>\n\n{table}\n</details>\n"
-              body += f"\n<!-- claude-review head={env['HEAD']} -->"
+              marker = "" if complete else "incomplete "
+              body += f"\n<!-- claude-review {marker}head={env['HEAD']} -->"
               review = {"commit_id": env["HEAD"], "event": "COMMENT", "body": body, "comments": [
                   {"path": f["path"], "line": f["line"], "side": "RIGHT", "body": text_of(f)} for f in inline]}
-              return subprocess.run(
-                  ["gh", "api", f"repos/{env['GITHUB_REPOSITORY']}/pulls/{env['NUMBER']}/reviews", "--input", "-", "--silent"],
-                  input=json.dumps(review), text=True).returncode
+              return submit(review)
 
           inline = [f for f in kept if (f["path"], f["line"]) in shown]
           rest = [f for f in kept if (f["path"], f["line"]) not in shown]
           if post(inline, rest) and (not inline or post([], kept)):
               sys.exit("GitHub did not take the review")
+          if not complete:
+              sys.exit("Claude review did not complete successfully; review posted without marking this head reviewed")
