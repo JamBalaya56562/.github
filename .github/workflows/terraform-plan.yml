@@ -28,6 +28,15 @@ on:
         type: string
         required: false
         default: LATEST_APPLY_RUN_ID
+    secrets:
+      # Keep declarations optional for existing inherited callers and for
+      # conditionally skipped jobs. Preserve the existing runtime checks.
+      TF_TOKEN_GITHUB:
+        description: "GitHub token with repository variables:read and permissions to read resources managed by the OpenTofu providers."
+        required: false
+      TF_STATE_PASSPHRASE:
+        description: "Passphrase for encrypted OpenTofu state."
+        required: false
 
 permissions:
   contents: read
@@ -48,8 +57,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Callers trigger on `pull_request_target`, which hands this workflow
-  # every secret while it runs the PR's own configuration, and `tofu plan`
+  # Callers trigger on `pull_request_target`, which passes sensitive
+  # credentials while it runs the PR's own configuration, and `tofu plan`
   # can execute code from that configuration. Plan therefore runs only for
   # a PR opened from this repository or by someone with write access to it.
   authorize:

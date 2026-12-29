@@ -32,4 +32,6 @@ jobs:
       working_directory: infra/dotgithub
       state_artifact_name: terraform-state-dotgithub
       state_run_id_variable: LATEST_APPLY_RUN_ID_DOTGITHUB
-    secrets: inherit
+    secrets:
+      TF_TOKEN_GITHUB: ${{ secrets.TF_TOKEN_GITHUB }}
+      TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}

@@ -4,7 +4,7 @@ name: Terraform Apply
 # persists the post-apply state as a GitHub Actions artifact, and
 # auto-files / auto-closes a tracking issue on failure.
 #
-# Caller example (vivarium/.github/workflows/terraform-apply.yml):
+# Example named caller for a repository using infra/github:
 #
 #   jobs:
 #     apply:
@@ -12,7 +12,9 @@ name: Terraform Apply
 #       with:
 #         working_directory: infra/github
 #         failure_issue_labels: '["type: bug","priority: p0","scope: infra","status: apply-failure"]'
-#       secrets: inherit
+#       secrets:
+#         TF_TOKEN_GITHUB: ${{ secrets.TF_TOKEN_GITHUB }}
+#         TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}
 #
 # State persistence is per-caller-repo: the artifact, the run-id repo
 # variable, and the concurrency group are all scoped to the caller.
@@ -64,6 +66,16 @@ on:
         type: string
         required: false
         default: LATEST_APPLY_RUN_ID
+    secrets:
+      # Keep declarations optional for existing inherited callers and for
+      # environment-gated applies. A same-named job environment secret takes
+      # precedence; preserve the existing runtime checks.
+      TF_TOKEN_GITHUB:
+        description: "GitHub token with repository variables:write (read, create, update, delete) and permissions to manage resources through the OpenTofu providers."
+        required: false
+      TF_STATE_PASSPHRASE:
+        description: "Passphrase for encrypted OpenTofu state."
+        required: false
 
 permissions:
   contents: read

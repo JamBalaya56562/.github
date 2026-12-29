@@ -28,4 +28,6 @@ jobs:
     uses: ./.github/workflows/terraform-apply.yml
     with:
       working_directory: infra/github-org
-    secrets: inherit
+    secrets:
+      TF_TOKEN_GITHUB: ${{ secrets.TF_TOKEN_GITHUB }}
+      TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}

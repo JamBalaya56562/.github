@@ -33,4 +33,5 @@ jobs:
     uses: ./.github/workflows/terraform-autofix.yml
     with:
       working_directory: infra/github-org
-    secrets: inherit
+    secrets:
+      TF_TOKEN_GITHUB: ${{ secrets.TF_TOKEN_GITHUB }}

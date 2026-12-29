@@ -63,9 +63,13 @@ orchestrates the `tofu` binary — and sharing the workflow logic removes
   seed-state and backup share the group named after the state artifact
   (`terraform-state`), and each PR's plan runs in its own
   `terraform-state-plan-<PR number>` group.
-- **Secrets** flow via `secrets: inherit` — `TF_TOKEN_GITHUB` and
-  `TF_STATE_PASSPHRASE` are resolved in the caller repo. Reusable
-  workflows never see each other's secrets store.
+- **Secrets** are passed by name from new callers: map `TF_TOKEN_GITHUB`
+  and `TF_STATE_PASSPHRASE` for plan and apply, or only
+  `TF_TOKEN_GITHUB` for autofix. Existing callers using
+  `secrets: inherit` remain compatible. A same-named secret in the
+  apply job's environment takes precedence over repository or
+  organization secrets. Reusable workflows resolve secrets in the
+  caller repository, not in the shared workflow repository.
 - **State encryption**: plan, apply and seed encrypt the state with
   `TF_STATE_PASSPHRASE` (64 hex characters) before it is uploaded, because
   any signed-in user can download the artifacts of a public repository.
