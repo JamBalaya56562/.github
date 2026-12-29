@@ -13,10 +13,13 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
 // Execute the actual github-script source with mocked API calls. This
 // deliberately fails if a workflow step is renamed or its block is missing.
-function stepScript(yaml, name) {
+function stepBlock(yaml, name) {
   const start = yaml.indexOf('      - name: ' + name + '\n');
   assert.notEqual(start, -1, name);
-  const block = yaml.slice(start).split(/\n      - name: /)[0];
+  return yaml.slice(start).split(/\n      - name: /)[0];
+}
+function stepScript(yaml, name) {
+  const block = stepBlock(yaml, name);
   const marker = '          script: |\n';
   assert.ok(block.includes(marker), name);
   const lines = block.split(marker)[1].split('\n');
@@ -26,7 +29,7 @@ function stepScript(yaml, name) {
     else if (line === '') result.push('');
     else break;
   }
-  return new AsyncFunction('github', 'context', 'core', 'process', result.join('\n'));
+  return new AsyncFunction('github', 'context', 'core', 'process', 'require', result.join('\n'));
 }
 const context = { repo: { owner: 'synthetic', repo: 'test' }, runId: 222 };
 const apiError = status => Object.assign(new Error('HTTP ' + status), { status });
@@ -42,16 +45,50 @@ const defaults = {
   STATE_ARTIFACT_NAME: 'test-artifact',
 };
 
-async function run(yaml, step, env, actions) {
+async function run(yaml, step, env, actions, issues = {}) {
   const outputs = {};
   await stepScript(yaml, step)(
-    { rest: { actions } },
-    context,
-    { setOutput: (key, value) => { outputs[key] = value; } },
+    { rest: { actions, issues } },
+    { ...context, sha: '1234567890', workflow: 'test' },
+    { setOutput: (key, value) => { outputs[key] = value; }, warning: message => { outputs.warning = message; } },
     { env: { ...defaults, ...env } },
   );
   return outputs;
 }
+
+test('seed rejects mismatched local module state targets but preserves reusable caller inputs', async () => {
+  const step = 'Validate local state target';
+  const local = { repo: { owner: 'aletheia-works', repo: '.github' } };
+  const check = (env, ctx = local) => stepScript(seed, step)({}, ctx, {}, { env });
+  const org = { MODULE_DIR: 'infra/github-org', STATE_ARTIFACT_NAME: 'terraform-state', STATE_RUN_ID_VARIABLE: 'LATEST_APPLY_RUN_ID' };
+  const dotgithub = { MODULE_DIR: 'infra/dotgithub', STATE_ARTIFACT_NAME: 'terraform-state-dotgithub', STATE_RUN_ID_VARIABLE: 'LATEST_APPLY_RUN_ID_DOTGITHUB' };
+  for (const [name, env] of [['org', org], ['dotgithub', dotgithub]]) {
+    const caller = workflow(`${name}-terraform-apply`);
+    assert.ok(caller.includes(`working_directory: ${env.MODULE_DIR}`));
+    for (const [key, value] of [['state_artifact_name', env.STATE_ARTIFACT_NAME], ['state_run_id_variable', env.STATE_RUN_ID_VARIABLE]]) {
+      const explicit = caller.match(new RegExp(`^      ${key}: (.+)$`, 'm'));
+      if (explicit) assert.equal(explicit[1], value);
+      else assert.ok(apply.includes(`        default: ${value}`));
+    }
+  }
+  await check(org);
+  await check(dotgithub);
+  for (const env of [
+    { ...org, MODULE_DIR: dotgithub.MODULE_DIR },
+    { ...dotgithub, STATE_ARTIFACT_NAME: org.STATE_ARTIFACT_NAME },
+    { ...dotgithub, STATE_RUN_ID_VARIABLE: org.STATE_RUN_ID_VARIABLE },
+    { ...dotgithub, MODULE_DIR: 'infra/unknown' },
+  ]) await assert.rejects(() => check(env), /must match the module README/);
+  const external = { MODULE_DIR: 'infra/github', STATE_ARTIFACT_NAME: 'custom-state', STATE_RUN_ID_VARIABLE: 'CUSTOM_POINTER' };
+  await check(external, context);
+  await check(external, { repo: { owner: 'aletheia-works', repo: 'vivarium' } });
+  await check(external, { repo: { owner: 'synthetic', repo: '.github' } });
+  assert.ok(seed.indexOf('      - name: Validate local state target') < seed.indexOf('      - name: Guard unresolved apply'));
+  const block = stepBlock(seed, step);
+  assert.match(block, /MODULE_DIR: \$\{\{ inputs\.working_directory \}\}/);
+  assert.match(block, /STATE_ARTIFACT_NAME: \$\{\{ inputs\.state_artifact_name \}\}/);
+  assert.match(block, /STATE_RUN_ID_VARIABLE: \$\{\{ inputs\.state_run_id_variable \}\}/);
+});
 
 const source = 'Resolve recorded state';
 const expectSource = async (env, api, expected) =>
@@ -65,7 +102,7 @@ test('seed supports true first import only after confirming read access', () =>
   expectSource({ QUEUED_RUN_ID: '' }, { getRepoVariable: failApi(404), listRepoVariables: ok }, { run_id: '', download_run_id: '' }));
 test('seed rejects same-run state, invalid ID, missing value, and unreadable pointer', async () => {
   await rejectSource({}, { getRepoVariable: get('222') }, /already published/);
-  await rejectSource({}, { getRepoVariable: get('bad') }, /not a valid run ID/);
+  await rejectSource({}, { getRepoVariable: get('bad') }, /not a valid run ID.*disable and drain.*module README/);
   await rejectSource({}, { getRepoVariable: get('') }, /empty or invalid/);
   await rejectSource({}, { getRepoVariable: failApi(404) }, /repository variable/);
   await rejectSource({ QUEUED_RUN_ID: '' }, { getRepoVariable: failApi(404), listRepoVariables: failApi(403) }, /403/);
@@ -133,7 +170,7 @@ for (const [name, yaml, step] of [
   });
 }
 
-for (const [name, yaml] of [['seed', seed], ['apply', apply], ['plan', plan], ['backup', backup]]) {
+for (const [name, yaml] of [['seed', seed], ['apply', apply], ['plan', plan]]) {
   test(name + ' blocks unresolved applies and does not confuse permission denial with absence', async () => {
     const step = 'Guard unresolved apply';
     const absent = async args => {
@@ -141,11 +178,70 @@ for (const [name, yaml] of [['seed', seed], ['apply', apply], ['plan', plan], ['
       throw apiError(404);
     };
     await run(yaml, step, {}, { getRepoVariable: absent, listRepoVariables: ok });
-    await assert.rejects(() => run(yaml, step, {}, { getRepoVariable: get('222') }), /unresolved apply/);
+    await assert.rejects(() => run(yaml, step, {}, { getRepoVariable: get('222') }), /unresolved apply.*disable and drain.*module README/);
     await assert.rejects(() => run(yaml, step, {}, { getRepoVariable: absent, listRepoVariables: failApi(403) }), /403/);
     await assert.rejects(() => run(yaml, step, {}, { getRepoVariable: failApi(500) }), /500/);
   });
 }
+test('backup renews the recorded state without changing the pending marker', async () => {
+  const step = 'Warn about unresolved apply';
+  const named = (name, fn) => async args => {
+    assert.equal(args.name, name);
+    return fn(args);
+  };
+  const pending = fn => named('TEST_STATE_PENDING_APPLY', fn);
+  const pointer = fn => named('TEST_STATE', fn);
+  const absent = pending(failApi(404));
+  assert.deepEqual(await run(backup, step, {}, { getRepoVariable: absent, listRepoVariables: ok }), {});
+  const warned = await run(backup, step, {}, { getRepoVariable: pending(get('222')) });
+  assert.equal(warned.pending, 'true');
+  assert.match(warned.warning, /marker is left intact.*expires after at most 90 days.*not renewed.*disable and drain/);
+  await assert.rejects(() => run(backup, step, {}, { getRepoVariable: absent, listRepoVariables: failApi(403) }), /403/);
+  await assert.rejects(() => run(backup, step, {}, { getRepoVariable: failApi(500) }), /500/);
+  const resolve = 'Resolve the run holding the state';
+  assert.deepEqual(await run(backup, resolve, {}, { getRepoVariable: pointer(get('333')) }), { run_id: '333' });
+  await assert.rejects(() => run(backup, resolve, {}, { getRepoVariable: pointer(get('222')) }), /already recorded/);
+  await assert.rejects(() => run(backup, resolve, {}, { getRepoVariable: pointer(get('bad')) }), /valid run ID.*disable and drain.*Reconcile any pending apply first/);
+  await assert.rejects(() => run(backup, resolve, { QUEUED_RUN_ID: '' }, { getRepoVariable: pointer(failApi(404)), listRepoVariables: ok }), /TEST_STATE is unset.*disable and drain.*Reconcile any pending apply first/);
+  await assert.rejects(() => run(backup, resolve, {}, { getRepoVariable: pointer(failApi(404)), listRepoVariables: ok }), /not a readable repository variable/);
+  await assert.rejects(() => run(backup, resolve, { QUEUED_RUN_ID: '' }, { getRepoVariable: pointer(failApi(404)), listRepoVariables: failApi(403) }), /403/);
+  await assert.rejects(() => run(backup, resolve, {}, { getRepoVariable: pointer(failApi(500)) }), /500/);
+  let updates = [];
+  const publish = 'Point the run-id variable at this run';
+  const updateRepoVariable = async args => updates.push(args);
+  await run(backup, publish, { VARIABLE: 'TEST_STATE' }, { getRepoVariable: get('111'), updateRepoVariable });
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].name, 'TEST_STATE');
+  assert.equal(updates[0].value, '222');
+  await run(backup, publish, { VARIABLE: 'TEST_STATE' }, { getRepoVariable: get('333'), updateRepoVariable });
+  assert.equal(updates.length, 1);
+});
+test('backup recovery advice does not recommend empty-state seed while an apply is pending', () => {
+  const body = stepBlock(backup, 'Report the missing artifact and stop')
+    .split('        run: |\n')[1].split('\n')
+    .filter(line => line.startsWith('          '))
+    .map(line => line.slice(10)).join('\n');
+  assert.ok(body);
+  for (const pending of ['true', '']) {
+    const result = spawnSync('bash', ['-s'], {
+      input: body,
+      encoding: 'utf8',
+      env: { ...process.env, ARTIFACT: 'test-artifact', RUN_ID: '111',
+        LABEL: '', MODULE_DIR: 'infra/test', PENDING_APPLY: pending },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    if (pending) {
+      assert.match(result.stdout, /test-artifact artifact for run 111.*Retry if transient.*Reconcile the marker first/);
+      assert.doesNotMatch(result.stdout, /start_from_empty_state=true/);
+    } else {
+      assert.match(result.stdout, /Retry if transient.*If confirmed lost.*disable and drain.*start_from_empty_state=true/);
+    }
+  }
+});
+test('plan explains that a marker may belong to an active run', async () => {
+  await assert.rejects(() => run(plan, 'Guard unresolved apply', {}, { getRepoVariable: get('333') }), /run 333.*still active.*Never clear/);
+});
 test('apply marks pending before mutation and cannot overwrite a prior marker', async () => {
   let written;
   await run(apply, 'Mark apply pending', {}, { createRepoVariable: async args => { written = args; } });
@@ -169,6 +265,45 @@ test('pending marker clears only after both pointer and marker match this run', 
   await assert.rejects(() => run(apply, step, {}, { getRepoVariable: markerOld, deleteRepoVariable }), /changed/);
   assert.deepEqual(deleted, []);
 });
+test('marker deletion retry accepts only verified readable absence', async () => {
+  const step = 'Clear reconciled apply marker';
+  let markerReads = 0;
+  const getRepoVariable = async args => {
+    if (args.name === 'TEST_STATE') return { data: { value: '222' } };
+    if (++markerReads === 1) return { data: { value: '222' } };
+    throw apiError(404);
+  };
+  await run(apply, step, {}, { getRepoVariable, deleteRepoVariable: failApi(404), listRepoVariables: ok });
+  assert.equal(markerReads, 2);
+  await assert.rejects(() => run(apply, step, {}, { getRepoVariable: get('222'), deleteRepoVariable: failApi(404), listRepoVariables: ok }), /still exists/);
+  await assert.rejects(() => run(apply, step, {}, { getRepoVariable: get('222'), deleteRepoVariable: failApi(404), listRepoVariables: failApi(403) }), /403/);
+});
+test('failure alert distinguishes blocked apply and early cancellation', async () => {
+  const issues = [];
+  const api = { listForRepo: async () => ({ data: [] }), create: async item => issues.push(item) };
+  await run(apply, 'Notify on failure', { WORKING_DIRECTORY: 'infra/test', PENDING_VARIABLE: 'TEST_STATE', PENDING_RUN_ID: '333', APPLY_OUTCOME: 'skipped', MARK_PENDING: 'skipped' }, {}, api);
+  assert.match(issues[0].body, /blocked before mutation/);
+  assert.match(issues[0].body, /inspect run 333.*TEST_STATE_PENDING_APPLY/);
+  await run(apply, 'Notify on failure', { WORKING_DIRECTORY: 'infra/test', PENDING_VARIABLE: 'TEST_STATE', APPLY_OUTCOME: 'skipped', MARK_PENDING: 'success', CLEAR_PENDING: 'skipped' }, {}, api);
+  assert.match(issues[1].body, /did not start/);
+  assert.match(issues[1].body, /inspect run 222.*TEST_STATE_PENDING_APPLY/);
+  for (const [index, markOutcome] of ['failure', 'cancelled'].entries()) {
+    await run(apply, 'Notify on failure', { WORKING_DIRECTORY: 'infra/test', PENDING_VARIABLE: 'TEST_STATE', APPLY_OUTCOME: 'skipped', MARK_PENDING: markOutcome, CLEAR_PENDING: 'skipped' }, {}, api);
+    const body = issues[2 + index].body;
+    assert.match(body, /TEST_STATE_PENDING_APPLY.*did not complete.*apply did not start.*token permissions or API errors.*verify whether the marker exists/);
+    assert.doesNotMatch(body, /owner must inspect run .*reconcile state before clearing/);
+  }
+});
+test('failure alert distinguishes uncertain marker clearance from confirmed marker persistence', async () => {
+  const issues = [];
+  const api = { listForRepo: async () => ({ data: [] }), create: async item => issues.push(item) };
+  for (const outcome of ['failure', 'cancelled']) {
+    await run(apply, 'Notify on failure', { WORKING_DIRECTORY: 'infra/test', PENDING_VARIABLE: 'TEST_STATE', APPLY_OUTCOME: 'success', MARK_PENDING: 'success', CLEAR_PENDING: outcome }, {}, api);
+    assert.match(issues.at(-1).body, /marker clearance attempt did not complete.*verify the recorded pointer.*still exists and which run it names.*if absent, verify the published artifact/);
+    assert.doesNotMatch(issues.at(-1).body, /must inspect run .*reconcile state before clearing/);
+  }
+});
+
 test('workflow ordering and state-publication gates fail closed', () => {
   assert.equal((seed.match(/      expected_recovery_source:/g) || []).length, 2);
   assert.match(seed, /if: steps\.source\.outputs\.download_run_id != ''/);
@@ -176,10 +311,21 @@ test('workflow ordering and state-publication gates fail closed', () => {
   assert.ok(apply.indexOf('      - name: Require a new state artifact') < apply.indexOf('      - name: Tofu Apply'));
   assert.match(apply, /run-id: \$\{\{ steps\.source\.outputs\.run_id \}\}/);
   assert.match(apply, /if: always\(\) && steps\.encrypted_state\.outcome == 'success'/);
-  assert.match(apply, /if: always\(\) && steps\.upload\.outcome == 'success'/);
+  assert.match(apply, /if: always\(\) && steps\.apply\.outcome == 'success' && steps\.upload\.outcome == 'success'/);
   assert.ok(apply.indexOf('      - name: Mark apply pending') < apply.indexOf('      - name: Tofu Apply'));
-  assert.match(apply, /if: always\(\) && steps\.publish_pointer\.outcome == 'success'/);
-  assert.match(apply, /if: success\(\) && steps\.apply\.outcome == 'success' && steps\.publish_pointer\.outcome == 'success' && steps\.clear_pending\.outcome == 'success'/);
+  assert.match(stepBlock(apply, 'Clear reconciled apply marker'), /^        if: always\(\) && steps\.apply\.outcome == 'success' && steps\.publish_pointer\.outcome == 'success'$/m);
+  assert.match(stepBlock(apply, 'Auto-close resolved failure issue'), /^        if: always\(\) && steps\.apply\.outcome == 'success' && steps\.publish_pointer\.outcome == 'success' && steps\.clear_pending\.outcome == 'success'$/m);
+  assert.match(stepBlock(backup, 'Warn about unresolved apply'), /^        id: pending_guard$/m);
+  assert.match(stepBlock(backup, 'Resolve the run holding the state'), /QUEUED_RUN_ID: \$\{\{ vars\[inputs\.state_run_id_variable\] \}\}/);
+  for (const yaml of [seed, apply, plan]) {
+    assert.match(stepBlock(yaml, 'Require the recorded state'), /disable and drain the module apply and backup callers before recovery imports; follow the module README/);
+  }
+  const lost = stepBlock(backup, 'Report the missing artifact and stop');
+  assert.match(lost, /disable and drain the module apply and backup callers before recovery imports; follow the module README/);
+  assert.match(lost, /PENDING_APPLY: \$\{\{ steps\.pending_guard\.outputs\.pending \}\}/);
+  assert.match(lost, /if \[ "\$PENDING_APPLY" = true \]; then[\s\S]*?Reconcile the marker first[\s\S]*?exit 1\n +fi/);
+  assert.match(apply, /contains\(fromJSON\('\["success", "failure", "cancelled"\]'\), steps\.mark_pending\.outcome\) && steps\.clear_pending\.outcome != 'success'/);
+  assert.equal((workflow('test-state-workflows').match(/terraform-plan\.yml/g) || []).length, 2);
   assert.match(apply, /steps\.artifact_guard\.outputs\.artifact_exists != 'true'/);
 
   for (const yaml of [seed, apply, backup]) {
@@ -221,3 +367,33 @@ for (const [name, yaml] of [['seed', seed], ['apply', apply], ['backup', backup]
     }
   });
 }
+
+test('plan comment identifies the actual PR head, not pull_request_target base SHA', async () => {
+  const head = 'a'.repeat(40);
+  const base = 'b'.repeat(40);
+  const env = {
+    PLAN_OUTPUT_PATH: 'plan_output.txt',
+    WORKING_DIRECTORY: 'infra/test',
+    FMT_STATUS: 'success',
+    VALIDATE_STATUS: 'success',
+    PLAN_STATUS: 'success',
+  };
+  assert.match(stepBlock(plan, 'Checkout'), /ref: \$\{\{ github\.event\.pull_request\.head\.sha \|\| github\.sha \}\}/);
+  let posted;
+  const issues = {
+    listComments: async () => ({ data: [] }),
+    createComment: async data => { posted = data; },
+  };
+  await stepScript(plan, 'Post Plan to PR')(
+    { rest: { issues } },
+    { ...context, sha: base, actor: 'synthetic', issue: { number: 1 },
+      payload: { pull_request: { head: { sha: head } } } },
+    {}, { env },
+    name => {
+      assert.equal(name, 'fs');
+      return { readFileSync: () => 'No changes.' };
+    },
+  );
+  assert.ok(posted.body.includes('Planned head: ' + head));
+  assert.ok(!posted.body.includes(base.slice(0, 7)));
+});

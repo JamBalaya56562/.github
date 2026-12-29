@@ -37,9 +37,12 @@ permissions:
 # Plan only reads the state, so it stays out of the group apply, seed
 # and backup share: GitHub keeps one pending run per group, and a plan
 # queued there would cancel an apply already waiting its turn. A newer
-# plan for the same PR supersedes the older one. A plan that overlaps an
-# apply reads the state from before that apply and may show changes the
-# apply is making; re-run it once the apply has finished.
+# plan for the same PR supersedes the older one. If it encounters an
+# active or unresolved apply marker at its initial guard, it stops;
+# retry once the active apply has finished and its marker is cleared.
+# A plan can still overlap an apply before its marker is created or
+# read a queued run-ID value from before a completed apply. Re-run after
+# any overlapping apply finishes; the guard does not guarantee freshness.
 concurrency:
   group: ${{ inputs.state_artifact_name }}-plan-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -99,14 +102,16 @@ jobs:
           script: |
             const name = process.env.STATE_RUN_ID_VARIABLE + '_PENDING_APPLY';
             const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            let runId;
             try {
-              await github.rest.actions.getRepoVariable({ ...repo, name });
+              const { data } = await github.rest.actions.getRepoVariable({ ...repo, name });
+              runId = /^[1-9][0-9]*$/.test(data.value) ? data.value : 'unknown';
             } catch (e) {
               if (e.status !== 404) throw e;
               await github.rest.actions.listRepoVariables({ ...repo, per_page: 1 });
               return;
             }
-            throw new Error(`${name} indicates an unresolved apply. Reconcile the state and clear the marker only after owner verification.`);
+            throw new Error(`${name} indicates an unresolved apply (run ${runId}). If the run is still active, wait for it to finish and re-run this plan. Never clear a marker while an apply is active; if it remains afterward, disable and drain the module apply and backup callers before editing the marker or pointer. Follow the Interrupted apply section of the module README for owner reconciliation.`);
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -177,7 +182,7 @@ jobs:
           ARTIFACT: ${{ inputs.state_artifact_name }}
           MODULE_DIR: ${{ inputs.working_directory }}
         run: |
-          echo "::error::${VARIABLE} points at run ${RUN_ID}, but its ${ARTIFACT} artifact could not be downloaded. Refusing to continue with an empty state. Re-run this job if the download failed transiently; if the artifact is gone, rebuild the state of ${MODULE_DIR} by dispatching the Seed Terraform State workflow with start_from_empty_state=true and expected_recovery_source equal to the current run-id repository variable; disable both after the first import. Import every remaining resource in a fresh run."
+          echo "::error::${VARIABLE} points at run ${RUN_ID}, but its ${ARTIFACT} artifact could not be downloaded. Refusing to continue with an empty state. Re-run this job if the download failed transiently; if the artifact is confirmed lost, disable and drain the module apply and backup callers before recovery imports; follow the module README, then rebuild the state of ${MODULE_DIR} by dispatching the Seed Terraform State workflow with start_from_empty_state=true and expected_recovery_source equal to the current run-id repository variable; disable both after the first import. Import every remaining resource in a fresh run."
           exit 1
 
       - name: Tofu Init
@@ -304,7 +309,7 @@ jobs:
             </details>
 
             ---
-            *Triggered by: @${context.actor} | Commit: ${context.sha.slice(0, 7)}*
+            *Triggered by: @${context.actor} | Planned head: ${context.payload.pull_request.head.sha}*
             ${marker}
             `;
 

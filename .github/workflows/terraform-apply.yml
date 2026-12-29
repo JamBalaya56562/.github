@@ -103,13 +103,14 @@ jobs:
             const name = process.env.STATE_RUN_ID_VARIABLE + '_PENDING_APPLY';
             const repo = { owner: context.repo.owner, repo: context.repo.repo };
             try {
-              await github.rest.actions.getRepoVariable({ ...repo, name });
+              const { data } = await github.rest.actions.getRepoVariable({ ...repo, name });
+              core.setOutput('pending_run_id', /^[1-9][0-9]*$/.test(data.value) ? data.value : 'unknown');
             } catch (e) {
               if (e.status !== 404) throw e;
               await github.rest.actions.listRepoVariables({ ...repo, per_page: 1 });
               return;
             }
-            throw new Error(`${name} indicates an unresolved apply. Reconcile the state and clear the marker only after owner verification.`);
+            throw new Error(`${name} indicates an unresolved apply. Before editing the marker or pointer, disable and drain the module apply and backup callers; follow the Interrupted apply section of the module README. Reconcile the state and clear the marker only after owner verification.`);
 
       # A reusable caller must use a fresh run for apply after seed. Do
       # not proceed with stale state or replace an artifact from an earlier
@@ -192,7 +193,7 @@ jobs:
               const { data } = await github.rest.actions.getRepoVariable({ ...repo, name });
               runId = data.value;
               if (typeof runId !== 'string' || !/^[1-9][0-9]*$/.test(runId)) {
-                throw new Error(`${name} has an invalid recorded run ID. Correct the variable, or use the explicitly confirmed seed recovery procedure.`);
+                throw new Error(`${name} has an invalid recorded run ID. Correct the variable, or disable and drain the module apply and backup callers before the explicitly confirmed seed recovery procedure in the module README.`);
               }
             } catch (e) {
               if (e.status !== 404) throw e;
@@ -226,7 +227,7 @@ jobs:
           ARTIFACT: ${{ inputs.state_artifact_name }}
           MODULE_DIR: ${{ inputs.working_directory }}
         run: |
-          echo "::error::${VARIABLE} points at run ${RUN_ID}, but its ${ARTIFACT} artifact could not be downloaded. Refusing to continue with an empty state. Retry if transient. If confirmed lost, rebuild ${MODULE_DIR} in a new Seed Terraform State run with start_from_empty_state=true and expected_recovery_source equal to the current repository variable; disable both after the first import. Import every remaining resource in a fresh run."
+          echo "::error::${VARIABLE} points at run ${RUN_ID}, but its ${ARTIFACT} artifact could not be downloaded. Refusing to continue with an empty state. Retry if transient. If confirmed lost, disable and drain the module apply and backup callers before recovery imports; follow the module README, then rebuild ${MODULE_DIR} in a new Seed Terraform State run with start_from_empty_state=true and expected_recovery_source equal to the current repository variable; disable both after the first import. Import every remaining resource in a fresh run."
           exit 1
 
       - name: Tofu Init
@@ -307,12 +308,13 @@ jobs:
           overwrite: false
           if-no-files-found: error
 
-      # Advance the recorded pointer only after an actual successful upload
-      # and only if the source has not changed. This also preserves partial
-      # state after a failed apply, without pointing at a missing artifact.
+      # Publish the pointer only for a successful apply. A failed or cancelled
+      # apply can have an in-flight mutation absent from its saved state.
+      # Keep any encrypted partial artifact and the pending marker for owner
+      # reconciliation, without replacing the previously recorded pointer.
       - name: Update latest apply run ID
         id: publish_pointer
-        if: always() && steps.upload.outcome == 'success'
+        if: always() && steps.apply.outcome == 'success' && steps.upload.outcome == 'success'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
@@ -349,22 +351,41 @@ jobs:
 
       - name: Clear reconciled apply marker
         id: clear_pending
-        if: always() && steps.publish_pointer.outcome == 'success'
+        if: always() && steps.apply.outcome == 'success' && steps.publish_pointer.outcome == 'success'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
         with:
           github-token: ${{ secrets.TF_TOKEN_GITHUB }}
+          retries: 3
           script: |
             const name = process.env.STATE_RUN_ID_VARIABLE;
             const repo = { owner: context.repo.owner, repo: context.repo.repo };
             const runId = String(context.runId);
             const { data: pointer } = await github.rest.actions.getRepoVariable({ ...repo, name });
-            const { data: pending } = await github.rest.actions.getRepoVariable({ ...repo, name: name + '_PENDING_APPLY' });
-            if (pointer.value !== runId || pending.value !== runId) {
-              throw new Error('Recorded state or pending marker changed. Refusing to clear the marker.');
+            const variable = { ...repo, name: name + '_PENDING_APPLY' };
+            if (pointer.value !== runId) {
+              throw new Error('Recorded state changed. Refusing to clear the marker.');
             }
-            await github.rest.actions.deleteRepoVariable({ ...repo, name: name + '_PENDING_APPLY' });
+            const { data: pending } = await github.rest.actions.getRepoVariable(variable);
+            if (pending.value !== runId) {
+              throw new Error('Pending marker changed. Refusing to clear the marker.');
+            }
+            try {
+              await github.rest.actions.deleteRepoVariable(variable);
+            } catch (e) {
+              // A retried delete can return 404 after the first succeeded.
+              // Confirm readable absence before treating that as success.
+              if (e.status !== 404) throw e;
+              await github.rest.actions.listRepoVariables({ ...repo, per_page: 1 });
+              try {
+                await github.rest.actions.getRepoVariable(variable);
+              } catch (verify) {
+                if (verify.status === 404) return;
+                throw verify;
+              }
+              throw new Error('Pending marker still exists after deletion.');
+            }
 
       # Failure notifier with find-or-create semantics: a subsequent
       # failure comments on the existing open issue rather than filing a
@@ -375,19 +396,38 @@ jobs:
           always() && (steps.apply.outcome == 'failure' ||
           steps.apply.outcome == 'cancelled' ||
           steps.require_state.outcome == 'failure' ||
-          (steps.apply.outcome == 'success' && steps.clear_pending.outcome != 'success') ||
+          (contains(fromJSON('["success", "failure", "cancelled"]'), steps.mark_pending.outcome) && steps.clear_pending.outcome != 'success') ||
           (failure() && steps.artifact_guard.outputs.artifact_exists != 'true'))
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           WORKING_DIRECTORY: ${{ inputs.working_directory }}
           FAILURE_ISSUE_LABELS: ${{ inputs.failure_issue_labels }}
           FAILURE_ISSUE_TYPE: ${{ inputs.failure_issue_type }}
+          PENDING_VARIABLE: ${{ inputs.state_run_id_variable }}
+          PENDING_RUN_ID: ${{ steps.pending_guard.outputs.pending_run_id }}
+          MARK_PENDING: ${{ steps.mark_pending.outcome }}
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
+          CLEAR_PENDING: ${{ steps.clear_pending.outcome }}
         with:
           script: |
             const workingDir = process.env.WORKING_DIRECTORY;
             const marker = `<!-- terraform-apply-failure:${workingDir} -->`;
             const sha = context.sha;
-            const shortSha = sha.slice(0, 7);
+            const blocked = !!process.env.PENDING_RUN_ID;
+            const unresolved = blocked || (['success', 'failure', 'cancelled'].includes(process.env.MARK_PENDING) && process.env.CLEAR_PENDING !== 'success');
+            const pendingRun = blocked ? process.env.PENDING_RUN_ID : String(context.runId);
+            const summary = blocked ? 'Apply blocked before mutation by an earlier unresolved apply.' :
+              process.env.APPLY_OUTCOME === 'success' ? 'Apply completed, but state publication or marker clearing did not finish.' :
+              process.env.APPLY_OUTCOME === 'skipped' ? 'Apply did not start.' : 'Apply failed or was interrupted.';
+            const markerUnconfirmed = !blocked && ['failure', 'cancelled'].includes(process.env.MARK_PENDING);
+            const clearanceUnconfirmed = !blocked && ['failure', 'cancelled'].includes(process.env.CLEAR_PENDING);
+            const recovery = !unresolved ? [] : markerUnconfirmed ? [
+              '',
+              `The attempt to create repository variable \`${process.env.PENDING_VARIABLE}_PENDING_APPLY\` did not complete; apply did not start. Inspect run ${pendingRun}, including token permissions or API errors, and verify whether the marker exists. If it exists, reconcile it as described in the Interrupted apply section of the module README. Never clear an unverified marker.`,
+            ] : clearanceUnconfirmed ? [
+              '',
+              `The marker clearance attempt did not complete. Inspect run ${pendingRun} and verify the recorded pointer and whether repository variable \`${process.env.PENDING_VARIABLE}_PENDING_APPLY\` still exists and which run it names. Reconcile only the run named in the marker as described in the Interrupted apply section of the module README; if absent, verify the published artifact and pointer before retrying. Never recreate or clear an unverified marker.`,
+            ] : ['', `An owner must inspect run ${pendingRun} and reconcile state before clearing repository variable \`${process.env.PENDING_VARIABLE}_PENDING_APPLY\`. Follow the Interrupted apply section in the module README.`];
             const runUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const labels = JSON.parse(process.env.FAILURE_ISSUE_LABELS || '[]');
             const issueType = process.env.FAILURE_ISSUE_TYPE || '';
@@ -411,7 +451,8 @@ jobs:
                 repo: context.repo.repo,
                 issue_number: existing.number,
                 body: [
-                  `Apply failed again on commit \`${shortSha}\`.`,
+                  summary,
+                  ...recovery,
                   '',
                   `- **Commit**: ${sha}`,
                   `- **Run**: ${runUrl}`,
@@ -421,7 +462,8 @@ jobs:
               const body = [
                 marker,
                 '',
-                `Terraform apply failed for \`${workingDir}\`.`,
+                `Terraform apply workflow for \`${workingDir}\`: ${summary}`,
+                ...recovery,
                 '',
                 `- **Commit**: ${sha}`,
                 `- **Workflow**: ${context.workflow}`,
@@ -443,7 +485,7 @@ jobs:
       # Auto-close paired to "Notify on failure": when apply succeeds,
       # close any open auto-filed failure issue for this module.
       - name: Auto-close resolved failure issue
-        if: success() && steps.apply.outcome == 'success' && steps.publish_pointer.outcome == 'success' && steps.clear_pending.outcome == 'success'
+        if: always() && steps.apply.outcome == 'success' && steps.publish_pointer.outcome == 'success' && steps.clear_pending.outcome == 'success'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           WORKING_DIRECTORY: ${{ inputs.working_directory }}

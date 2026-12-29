@@ -41,7 +41,8 @@ callers of the reusable workflows in `.github/workflows/`.
 | `.github/workflows/dotgithub-terraform-plan.yml` | Thin caller — `tofu plan` + PR comment for changes under `infra/dotgithub/` |
 | `.github/workflows/dotgithub-terraform-apply.yml` | Thin caller — `tofu apply` on push to `main` |
 | `.github/workflows/dotgithub-terraform-autofix.yml` | Thin caller — `tofu fmt -recursive` and pushes fixes back to the PR branch, for a PR from this repo or by someone with write access to it |
-| `.github/workflows/seed-state.yml` | `workflow_dispatch` — one-off state bootstrap / recovery via `tofu import` (target this module by passing `working_directory=infra/dotgithub`) |
+| `.github/workflows/dotgithub-terraform-state-backup.yml` | Thin caller — weekly and post-apply renewal of this module's recorded encrypted state artifact |
+| `.github/workflows/seed-state.yml` | `workflow_dispatch` — one-off state bootstrap / recovery via `tofu import` (target this module by passing all three module inputs from the bootstrap example) |
 
 State is shipped as the `terraform-state-dotgithub` artifact and the
 latest run id is tracked in the `LATEST_APPLY_RUN_ID_DOTGITHUB` repo
@@ -67,6 +68,10 @@ and commit the lock alongside the constraint. Do not run local plan or
 apply; check the current commit's Plan job before merging.
 
 ### First-time bootstrap (import existing repo)
+
+Before the first import, disable and drain the module's apply and
+backup callers using the [recovery procedure](#interrupted-apply) below.
+Keep them disabled until all imports and verification are complete.
 
 The `.github` repository pre-existed this module, so
 `github_repository.this` and `github_repository_ruleset.main` have to
@@ -94,15 +99,16 @@ gh workflow run seed-state.yml --repo aletheia-works/.github \
 Each run uploads the updated state artifact and points
 `LATEST_APPLY_RUN_ID_DOTGITHUB` at it, so the next
 `dotgithub-terraform-apply` run picks up where the previous import
-left off.
+left off. Before re-enabling apply, follow the verification and
+backup steps below.
 
 ### Recovery (apply failed mid-run, state out of sync)
 
-When an apply errors out part-way and a resource exists live but is
-absent from state, the next apply will 422 on a uniqueness collision.
-Dispatch `seed-state.yml` for that one resource (same form as the
-bootstrap example above) to import it into state, then start a fresh
-apply workflow run.
+When an apply errors out part-way, some resources may exist live but
+be absent from the saved state. Reconcile the pending marker as described
+below before dispatching `seed-state.yml` for the missing resources.
+Use the module inputs from the bootstrap examples above for each
+import. Verify all imports before re-enabling apply.
 
 ## State management
 
@@ -118,27 +124,121 @@ two runs at once. Plan only reads the state and runs
 in its own per-PR group. Once the run-id variable is set, plan, apply
 and seed-state fail if its artifact cannot be downloaded instead of
 carrying on with an empty state (see `infra/github-org/README.md`).
-For confirmed state loss, set both recovery inputs as documented there,
-using this module's `LATEST_APPLY_RUN_ID_DOTGITHUB` value. Disable both
-after the first import.
+For confirmed state loss, disable and drain the apply and backup
+callers before the first recovery import. Use all three module inputs
+from the bootstrap examples plus both recovery inputs as documented
+there, using this module's `LATEST_APPLY_RUN_ID_DOTGITHUB` value.
+After the first import, disable both recovery inputs and import each
+remaining live resource in a fresh run. Verify all imports and follow
+the verification and backup steps below before re-enabling apply.
 
 ### Interrupted apply
 
 An apply creates a repository variable named after its run-ID pointer with
 the suffix `_PENDING_APPLY` immediately before mutating resources. It is
-cleared only after encrypted state is uploaded and the pointer is
-successfully recorded. If an apply is cancelled or state publication
-fails, seed, apply, plan and backup refuse to proceed while the marker
-exists. The last good artifact remains available.
+cleared only after a successful apply, encrypted state upload, and
+pointer publication. Any failed or cancelled apply, including a failed
+first apply with no state file, retains its marker for owner inspection.
+An available encrypted partial artifact is retained but does not replace
+the recorded pointer. Seed, apply and plan refuse to proceed while the
+marker exists. Backup can continue renewing the recorded artifact without
+clearing the marker, but does not renew the interrupted run's partial
+artifact. That artifact expires after at most 90 days; reconcile before
+its expiry. Preserving an encrypted copy in owner-approved restricted
+storage with the key managed separately may aid recovery, but the current
+workflows cannot restore that copy after the original artifact expires;
+using it requires a separately reviewed restore in GitHub Actions.
 
-An owner must inspect the recorded apply run and reconcile its state
-before clearing the marker. If an encrypted state artifact exists for
-that run, verify its provenance and contents privately before updating
-the pointer. If it does not, reconstruct the state under controlled
-maintenance, without concurrent automated applies. Do not clear a marker
-merely to retry a run or delete a downloadable artifact because its key
-is unavailable. Preserve the last good state and recover the passphrase
-or perform an explicitly reviewed migration.
+Before editing either repository variable, an owner must disable both
+`dotgithub-terraform-apply.yml` and `dotgithub-terraform-state-backup.yml` in the Actions
+UI, then verify no apply, backup or seed run for this module is running
+or queued. Do not dispatch a concurrent seed or make concurrent manual
+state edits. GitHub's variable-update API does not provide an atomic
+compare-and-swap; disabling and draining both callers is required, not
+optional, even if no backup is currently running. Keep them disabled
+throughout reconciliation. Coordinate a maintenance window with all
+maintainers: freeze all merges to main (including automated merges)
+and other changes affecting the module until recovery is complete.
+If this cannot be arranged, stop; manual recovery is not isolated
+from concurrent changes. If main's configuration prevents recovery,
+keep apply and backup disabled and drain their runs, merge only a
+separately reviewed corrective PR, then verify from the new main.
+Do not allow any main merges during verification.
+Both recorded and partial artifacts retain their own expiry while backup
+is disabled. Check both deadlines. For an extended pause with no import
+or manual state edit underway, an owner may re-enable only backup,
+dispatch a fresh backup before the recorded artifact expires, and verify
+successful renewal of the correct recorded artifact. Disable and drain
+it again before resuming reconciliation. Keep apply disabled. Backup
+does not renew the partial artifact.
+
+Inspect the run named in the marker and the live resources. If its
+encrypted artifact is usable, verify its provenance and contents privately
+before moving the pointer to that artifact. If the apply never mutated
+resources, verify that the recorded pointer (or its absence before initial
+bootstrap) is still correct. Otherwise reconcile missing state entries
+by importing live resources with the seed workflow (use
+`working_directory=infra/dotgithub`, `state_artifact_name=terraform-state-dotgithub`,
+and `state_run_id_variable=LATEST_APPLY_RUN_ID_DOTGITHUB`). Seed imports only
+addresses not already managed; if a resource was recreated under a new ID
+at an address already in state, stop and arrange an explicitly reviewed
+state migration in GitHub Actions before importing. Seed cannot remove or
+replace a managed address; do not delete an available artifact or force
+empty-state recovery as a workaround.
+
+Once the owner has established the correct source in every case, clear
+the marker only when ready to run any reviewed recovery imports or, if
+no imports are needed, the verification plan. Keep apply and backup
+disabled; never clear the marker merely to retry an uncertain run. If any
+recovery import fails, stop and reconcile again before continuing.
+
+After recovery, open a temporary verification PR from current main
+with a documentation-only change under this module's directory (leave
+the OpenTofu configuration unchanged). Review the resulting Actions
+plan for only expected remaining changes, not necessarily zero changes.
+Record the complete planned head shown in its PR plan comment. Before
+closing the temporary PR, check that it matches the current head using
+`gh pr view <PR> --json headRefOid --jq .headRefOid`. In a git checkout
+with origin pointing to this repository, run `git fetch origin main:refs/remotes/origin/main` and
+`git fetch origin refs/pull/<PR>/head`, and confirm
+`git rev-parse FETCH_HEAD` matches the planned head. Record
+`git merge-base origin/main FETCH_HEAD`; it must equal current
+`git rev-parse origin/main`. Stop on a mismatch or failed plan and
+repeat verification from current main after any reviewed correction.
+Do not merge this verification PR. The regular plan workflow publishes
+its output in the public PR and Actions logs; if confidential plan output
+is needed, stop and arrange a separately reviewed private recovery route
+rather than expose it. Do not run a local plan or apply. If the result is
+unexpected, stale, or the plan workflow cannot start, stop and
+investigate. If the organization Actions event policy allowing
+`pull_request_target` is missing, follow the [org recovery procedure](../github-org/README.md#interrupted-apply).
+Before restoring that policy or making any org state edit or import,
+also freeze changes affecting the org module and disable and drain
+`org-terraform-apply.yml` and `org-terraform-state-backup.yml` as well.
+Follow that procedure, including its stop-and-migrate rule for a replaced
+resource; retry verification using a new or updated verification PR.
+Verify both affected modules before re-enabling either apply.
+Do not bypass plan verification.
+Otherwise close the temporary PR. Re-enable the backup caller, dispatch
+a fresh backup and verify it successfully renewed the correct recorded
+artifact before re-enabling apply. If renewal fails, keep apply disabled
+until the recorded state is established and renewed. Pushes while apply
+was disabled are not replayed. While the maintenance freeze is still in
+effect, fetch main again and verify that its tip matches the recorded
+merge base of the successfully planned PR head. Re-enable apply and
+repeat that fetch and comparison before dispatching an apply or ending
+the freeze. If main has changed, stop, disable and drain apply and
+backup again, and repeat
+verification with a new or updated PR based on current main; rerunning
+the old PR head is not sufficient. Dispatch a fresh apply only for
+reviewed unapplied changes and confirm its result. If no further apply
+is needed, an owner can close the corresponding apply-failure issue
+after confirming reconciliation and successful backup renewal.
+Preserve all available artifacts; recover the passphrase or use a reviewed
+migration rather than discarding state because its key is unavailable.
+
+The plan workflow requires the `TF_TOKEN_GITHUB` secret to read repository
+variables in addition to the provider's API permissions. It does not write state.
 
 ## File layout
 

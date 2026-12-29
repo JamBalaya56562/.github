@@ -55,10 +55,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # An earlier apply may have mutated remote resources before its
-      # encrypted state could be published. Refuse stale-state operations
-      # until an owner has reconciled the recorded state and marker.
-      - name: Guard unresolved apply
+      # Renewal copies the recorded encrypted artifact, without mutating
+      # remote resources or clearing any pending marker. Keep the lease
+      # alive while an apply awaits reconciliation; disable and drain both
+      # callers before manual pointer edits and throughout reconciliation.
+      - name: Warn about unresolved apply
         id: pending_guard
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
@@ -75,7 +76,8 @@ jobs:
               await github.rest.actions.listRepoVariables({ ...repo, per_page: 1 });
               return;
             }
-            throw new Error(`${name} indicates an unresolved apply. Reconcile the state and clear the marker only after owner verification.`);
+            core.setOutput('pending', 'true');
+            core.warning(`${name} indicates an unresolved apply. Renewing only the recorded state; the marker is left intact. Any partial artifact in the interrupted run expires after at most 90 days and is not renewed here. Before editing the marker or pointer, disable and drain apply and backup workflows; follow the module README and reconcile before expiry.`);
 
       - name: Require a new state artifact
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -95,17 +97,33 @@ jobs:
 
       - name: Resolve the run holding the state
         id: source
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          RUN_ID: ${{ vars[inputs.state_run_id_variable] }}
-          VARIABLE: ${{ inputs.state_run_id_variable }}
-          LABEL: ${{ inputs.module_label }}
-        run: |
-          set -euo pipefail
-          if [ -z "${RUN_ID}" ]; then
-            echo "::error::${VARIABLE} is unset, so there is no state to back up${LABEL:+ for ${LABEL}}. Run the apply, or seed the state first."
-            exit 1
-          fi
-          echo "run_id=${RUN_ID}" >> "$GITHUB_OUTPUT"
+          STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
+          QUEUED_RUN_ID: ${{ vars[inputs.state_run_id_variable] }}
+        with:
+          github-token: ${{ secrets.TF_TOKEN_GITHUB }}
+          script: |
+            const name = process.env.STATE_RUN_ID_VARIABLE;
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            let data;
+            try {
+              ({ data } = await github.rest.actions.getRepoVariable({ ...repo, name }));
+            } catch (e) {
+              if (e.status !== 404) throw e;
+              if (process.env.QUEUED_RUN_ID) {
+                throw new Error(`${name} is not a readable repository variable. State pointers must be repository-scoped; check permissions and the variable before retrying.`);
+              }
+              await github.rest.actions.listRepoVariables({ ...repo, per_page: 1 });
+              throw new Error(`${name} is unset; no recorded state can be renewed. Before editing the marker or pointer or importing, disable and drain the module apply and backup callers; follow the module README. Reconcile any pending apply first. An initial apply is appropriate only when no managed resources exist.`);
+            }
+            if (typeof data.value !== 'string' || !/^[1-9][0-9]*$/.test(data.value)) {
+              throw new Error(`${name} does not contain a valid run ID; refusing to renew unknown state. Before editing the marker or pointer or importing, disable and drain the module apply and backup callers; follow the module README. Reconcile any pending apply first.`);
+            }
+            if (data.value === String(context.runId)) {
+              throw new Error('This run already recorded state. Start a fresh backup run.');
+            }
+            core.setOutput('run_id', data.value);
 
       - name: Download state artifact
         id: artifact
@@ -124,8 +142,13 @@ jobs:
           RUN_ID: ${{ steps.source.outputs.run_id }}
           LABEL: ${{ inputs.module_label }}
           MODULE_DIR: ${{ inputs.working_directory }}
+          PENDING_APPLY: ${{ steps.pending_guard.outputs.pending }}
         run: |
-          echo "::error::The ${ARTIFACT} artifact for run ${RUN_ID} could not be downloaded, so this run cannot renew it${LABEL:+ for ${LABEL}}. Retry if transient. If confirmed lost, rebuild the state of ${MODULE_DIR} by importing the live resources with the Seed Terraform State workflow, using start_from_empty_state=true and expected_recovery_source equal to the current run-id repository variable only for the first import. Disable both recovery inputs afterward; then start a fresh backup run."
+          if [ "$PENDING_APPLY" = true ]; then
+            echo "::error::The ${ARTIFACT} artifact for run ${RUN_ID} could not be downloaded. Retry if transient. An apply is unresolved. Disable and drain the apply and backup callers before editing the pointer, and inspect the interrupted run for a usable encrypted artifact. Reconcile the marker first; do not start empty-state recovery just because the recorded artifact is unavailable."
+            exit 1
+          fi
+          echo "::error::The ${ARTIFACT} artifact for run ${RUN_ID} could not be downloaded, so this run cannot renew it${LABEL:+ for ${LABEL}}. Retry if transient. If confirmed lost, disable and drain the module apply and backup callers before recovery imports; follow the module README, then rebuild the state of ${MODULE_DIR} by importing the live resources with the Seed Terraform State workflow, using start_from_empty_state=true and expected_recovery_source equal to the current run-id repository variable only for the first import. Disable both recovery inputs afterward and complete the remaining imports. Follow the module README to verify and renew the recovered state before re-enabling apply."
           exit 1
 
       # Never renew plaintext state in a public artifact. A legacy state
@@ -158,6 +181,9 @@ jobs:
           overwrite: false
           if-no-files-found: error
 
+      # GitHub's repository variable update is not compare-and-swap. The
+      # owner must disable both callers and drain queued/running state
+      # operations before any manual pointer edit (see module README).
       - name: Point the run-id variable at this run
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:

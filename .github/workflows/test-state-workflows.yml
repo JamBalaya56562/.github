@@ -5,6 +5,9 @@ on:
     paths:
       - ".github/workflows/seed-state.yml"
       - ".github/workflows/terraform-apply.yml"
+      - ".github/workflows/org-terraform-apply.yml"
+      - ".github/workflows/dotgithub-terraform-apply.yml"
+      - ".github/workflows/terraform-plan.yml"
       - ".github/workflows/terraform-state-backup.yml"
       - ".github/workflows/test-state-workflows.yml"
       - "tests/state-workflows.test.cjs"
@@ -13,6 +16,9 @@ on:
     paths:
       - ".github/workflows/seed-state.yml"
       - ".github/workflows/terraform-apply.yml"
+      - ".github/workflows/org-terraform-apply.yml"
+      - ".github/workflows/dotgithub-terraform-apply.yml"
+      - ".github/workflows/terraform-plan.yml"
       - ".github/workflows/terraform-state-backup.yml"
       - ".github/workflows/test-state-workflows.yml"
       - "tests/state-workflows.test.cjs"

@@ -5,17 +5,15 @@ name: Seed Terraform State (import mode)
 # PAT, no local tofu install, no base64-encoded state file passed in.
 #
 # Why this exists:
-# - When tofu apply fails partway through, resources it never reached
-#   stay live in GitHub but absent from state. The next apply tries to
-#   create them again and 422s on the uniqueness check.
-# - terraform-apply.yml already ships the partial state forward (since
-#   the propagate-partial-state fix), so the *next* apply picks up the
-#   state for resources the failing run had already created.
-# - But when the very first create call gets rejected — typical 422 on
-#   a name collision after a stale state restore, or when a resource
-#   was previously hand-created — there is no partial state to ship,
-#   and the next apply walks straight back into the same wall.
-# - This workflow does the one thing that breaks the wall: it runs
+# - GitHub resources may already exist but be absent from recorded
+#   state, e.g. after an interrupted create or a manual creation.
+# - terraform-apply.yml retains any encrypted partial artifact from a
+#   failing run separately, and its pending marker blocks apply, plan
+#   and seed until the owner has reconciled the recorded state. See the
+#   module README before dispatching recovery imports.
+# - A rejected first create may not produce any partial state. Verify
+#   the marker and recorded state before clearing it for reviewed imports.
+# - This workflow runs
 #   `tofu import` against the existing live resource so state catches
 #   up, then publishes the new state through the same artifact +
 #   run-id-variable channel apply uses.
@@ -38,9 +36,10 @@ name: Seed Terraform State (import mode)
 # workflow run for each import into the same artifact. Never chain seed
 # and apply for the same module in a single caller run.
 #
-# After this workflow finishes, start the matching apply as a new run
-# (or wait for the next push to trigger it). The resource shows up as already
-# managed and the apply proceeds without 422s.
+# For bootstrap and recovery, disable and drain apply and backup before
+# the first import, complete every required import, then review the
+# Actions verification plan and renew the state before re-enabling apply.
+# See the module README; never merge a verification-only PR.
 
 on:
   workflow_call:
@@ -79,7 +78,7 @@ on:
         type: string
         default: LATEST_APPLY_RUN_ID
       start_from_empty_state:
-        description: "One-time recovery after confirming the recorded artifact is lost and cannot be downloaded, or its pointer is malformed. Requires expected_recovery_source. Disable for all subsequent imports."
+        description: "One-time recovery after confirming the recorded artifact is lost and cannot be downloaded, or its pointer is malformed. Disable and drain apply and backup per the module README before recovery. Requires expected_recovery_source. Disable for all subsequent imports."
         required: false
         type: boolean
         default: false
@@ -130,7 +129,7 @@ on:
         type: string
         default: LATEST_APPLY_RUN_ID
       start_from_empty_state:
-        description: "One-time recovery after confirming the recorded artifact is lost and cannot be downloaded, or its pointer is malformed. Requires expected_recovery_source. Disable for all subsequent imports."
+        description: "One-time recovery after confirming the recorded artifact is lost and cannot be downloaded, or its pointer is malformed. Disable and drain apply and backup per the module README before recovery. Requires expected_recovery_source. Disable for all subsequent imports."
         required: false
         type: boolean
         default: false
@@ -158,6 +157,26 @@ jobs:
     timeout-minutes: 30
 
     steps:
+      # Prevent accidental cross-module state use in this repository.
+      # Reusable callers in other repositories define their own pairs.
+      - name: Validate local state target
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          MODULE_DIR: ${{ inputs.working_directory }}
+          STATE_ARTIFACT_NAME: ${{ inputs.state_artifact_name }}
+          STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
+        with:
+          script: |
+            if (context.repo.owner !== 'aletheia-works' || context.repo.repo !== '.github') return;
+            const targets = new Map([
+              ['infra/github-org', ['terraform-state', 'LATEST_APPLY_RUN_ID']],
+              ['infra/dotgithub', ['terraform-state-dotgithub', 'LATEST_APPLY_RUN_ID_DOTGITHUB']],
+            ]);
+            const target = targets.get(process.env.MODULE_DIR);
+            if (!target || target[0] !== process.env.STATE_ARTIFACT_NAME || target[1] !== process.env.STATE_RUN_ID_VARIABLE) {
+              throw new Error('The module, state artifact and run-ID variable must match the module README. Refusing to import into another module.');
+            }
+
       # An earlier apply may have mutated remote resources before its
       # encrypted state could be published. Refuse stale-state operations
       # until an owner has reconciled the recorded state and marker.
@@ -178,7 +197,7 @@ jobs:
               await github.rest.actions.listRepoVariables({ ...repo, per_page: 1 });
               return;
             }
-            throw new Error(`${name} indicates an unresolved apply. Reconcile the state and clear the marker only after owner verification.`);
+            throw new Error(`${name} indicates an unresolved apply. Before editing the marker or pointer, disable and drain the module apply and backup callers; follow the Interrupted apply section of the module README. Reconcile the state and clear the marker only after owner verification.`);
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -265,7 +284,7 @@ jobs:
             }
             const validRunId = /^[1-9][0-9]*$/.test(runId);
             if (found && !validRunId && !recover) {
-              throw new Error(`${name} is not a valid run ID. Correct it, or explicitly confirm that its state is lost and supply both recovery inputs.`);
+              throw new Error(`${name} is not a valid run ID. Correct it, or explicitly confirm that its state is lost, disable and drain the module apply and backup callers, and supply both recovery inputs per the module README.`);
             }
             if (runId === String(context.runId)) {
               throw new Error('This run already published state. Start a new workflow run for each import.');
@@ -314,7 +333,7 @@ jobs:
           RUN_ID: ${{ steps.source.outputs.run_id }}
           ARTIFACT: ${{ inputs.state_artifact_name }}
         run: |
-          echo "::error::${VARIABLE} points at run ${RUN_ID}, but its ${ARTIFACT} artifact could not be downloaded. Retry if transient. If confirmed lost, start a new run with start_from_empty_state=true and expected_recovery_source equal to the current repository variable (under with: for reusable callers). Disable both recovery inputs after the first import; import all remaining resources in separate runs."
+          echo "::error::${VARIABLE} points at run ${RUN_ID}, but its ${ARTIFACT} artifact could not be downloaded. Retry if transient. If confirmed lost, disable and drain the module apply and backup callers before recovery imports; follow the module README, then start a new run with start_from_empty_state=true and expected_recovery_source equal to the current repository variable (under with: for reusable callers). Disable both recovery inputs after the first import; import all remaining resources in separate runs."
           exit 1
 
       - name: Tofu Init
