@@ -89,6 +89,49 @@ jobs:
         working-directory: ${{ inputs.working_directory }}
 
     steps:
+      # An earlier apply may have mutated remote resources before its
+      # encrypted state could be published. Refuse stale-state operations
+      # until an owner has reconciled the recorded state and marker.
+      - name: Guard unresolved apply
+        id: pending_guard
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
+        with:
+          github-token: ${{ secrets.TF_TOKEN_GITHUB }}
+          script: |
+            const name = process.env.STATE_RUN_ID_VARIABLE + '_PENDING_APPLY';
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            try {
+              await github.rest.actions.getRepoVariable({ ...repo, name });
+            } catch (e) {
+              if (e.status !== 404) throw e;
+              await github.rest.actions.listRepoVariables({ ...repo, per_page: 1 });
+              return;
+            }
+            throw new Error(`${name} indicates an unresolved apply. Reconcile the state and clear the marker only after owner verification.`);
+
+      # A reusable caller must use a fresh run for apply after seed. Do
+      # not proceed with stale state or replace an artifact from an earlier
+      # job/attempt under the same run ID.
+      - name: Require a new state artifact
+        id: artifact_guard
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATE_ARTIFACT_NAME: ${{ inputs.state_artifact_name }}
+        with:
+          script: |
+            const { data } = await github.rest.actions.listWorkflowRunArtifacts({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+              name: process.env.STATE_ARTIFACT_NAME,
+            });
+            if (data.total_count !== 0) {
+              core.setOutput('artifact_exists', 'true');
+              throw new Error('This run already has a state artifact. Start a fresh apply run; if a prior attempt did not record its state, verify its pointer before retrying.');
+            }
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -131,41 +174,59 @@ jobs:
             echo 'TF_ENCRYPTION_EOF'
           } >> "$GITHUB_ENV"
 
-      # Download the state artifact from the most recent successful apply
-      # run. The run-id is read from the repo variable named by
-      # `inputs.state_run_id_variable` (default `LATEST_APPLY_RUN_ID`),
-      # which is maintained by this workflow itself and by `seed-state.yml`.
-      # On a brand-new caller / module, seed-state must be dispatched once
-      # before the first push-triggered apply can find an artifact, OR the
-      # module must be designed to bootstrap from empty state via
-      # declarative `import` blocks.
+      # Read the pointer only after the shared concurrency group is held.
+      # A queued vars context may describe an older apply.
+      - name: Resolve recorded state
+        id: source
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
+          QUEUED_RUN_ID: ${{ vars[inputs.state_run_id_variable] }}
+        with:
+          github-token: ${{ secrets.TF_TOKEN_GITHUB }}
+          script: |
+            const name = process.env.STATE_RUN_ID_VARIABLE;
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            let runId = '';
+            try {
+              const { data } = await github.rest.actions.getRepoVariable({ ...repo, name });
+              runId = data.value;
+              if (typeof runId !== 'string' || !/^[1-9][0-9]*$/.test(runId)) {
+                throw new Error(`${name} has an invalid recorded run ID. Correct the variable, or use the explicitly confirmed seed recovery procedure.`);
+              }
+            } catch (e) {
+              if (e.status !== 404) throw e;
+              if (process.env.QUEUED_RUN_ID) {
+                throw new Error('State pointer is not a readable repository variable. Refusing to use empty state.');
+              }
+              await github.rest.actions.listRepoVariables({ ...repo, per_page: 1 });
+            }
+            if (runId === String(context.runId)) {
+              throw new Error('This run already recorded state. Start a fresh workflow run.');
+            }
+            core.setOutput('run_id', runId);
+
       - name: Download state artifact
         id: state
+        if: steps.source.outputs.run_id != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.state_artifact_name }}
           path: ${{ inputs.working_directory }}/
-          run-id: ${{ vars[inputs.state_run_id_variable] || github.run_id }}
+          run-id: ${{ steps.source.outputs.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # The download may only fail on a module's very first run, before
-      # any apply or seed has recorded a run-id. Once one is recorded, a
-      # failed download means the state is lost or unreachable, and
-      # carrying on with an empty state would try to create every
-      # resource: 422s on the ones that exist, duplicates of the ones the
-      # API does not deduplicate, and an upload that replaces the real
-      # state.
       - name: Require the recorded state
         id: require_state
-        if: steps.state.outcome != 'success' && vars[inputs.state_run_id_variable] != ''
+        if: steps.state.outcome != 'success' && steps.source.outputs.run_id != ''
         env:
           VARIABLE: ${{ inputs.state_run_id_variable }}
-          RUN_ID: ${{ vars[inputs.state_run_id_variable] }}
+          RUN_ID: ${{ steps.source.outputs.run_id }}
           ARTIFACT: ${{ inputs.state_artifact_name }}
           MODULE_DIR: ${{ inputs.working_directory }}
         run: |
-          echo "::error::${VARIABLE} points at run ${RUN_ID}, but its ${ARTIFACT} artifact could not be downloaded. Refusing to continue with an empty state. Re-run this job if the download failed transiently; if the artifact is gone, rebuild the state of ${MODULE_DIR} by dispatching the Seed Terraform State workflow with start_from_empty_state=true and importing every resource."
+          echo "::error::${VARIABLE} points at run ${RUN_ID}, but its ${ARTIFACT} artifact could not be downloaded. Refusing to continue with an empty state. Retry if transient. If confirmed lost, rebuild ${MODULE_DIR} in a new Seed Terraform State run with start_from_empty_state=true and expected_recovery_source equal to the current repository variable; disable both after the first import. Import every remaining resource in a fresh run."
           exit 1
 
       - name: Tofu Init
@@ -175,6 +236,24 @@ jobs:
 
       - name: Tofu Validate
         run: tofu validate
+
+      # Record that a mutation is about to start. This marker survives a
+      # failed or cancelled upload/recording step, so the next run cannot
+      # silently operate on the last good (but potentially stale) state.
+      - name: Mark apply pending
+        id: mark_pending
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
+        with:
+          github-token: ${{ secrets.TF_TOKEN_GITHUB }}
+          script: |
+            await github.rest.actions.createRepoVariable({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              name: process.env.STATE_RUN_ID_VARIABLE + '_PENDING_APPLY',
+              value: String(context.runId),
+            });
 
       - name: Tofu Apply
         id: apply
@@ -197,34 +276,80 @@ jobs:
           REPO_OWNER: ${{ github.repository_owner }}
           TFVAR_ASSIGNMENTS: ${{ inputs.tfvar_assignments }}
 
-      # Persist the post-apply state as an artifact. Save even on failure
-      # so partial state is recoverable.
+      # Preserve partial state from an attempted apply, but never publish
+      # an unencrypted legacy input or a state from a skipped apply.
+      - name: Require encrypted state before upload
+        id: encrypted_state
+        if: always() && (steps.apply.outcome == 'success' || steps.apply.outcome == 'failure' || steps.apply.outcome == 'cancelled') && hashFiles(format('{0}/terraform.tfstate', inputs.working_directory)) != ''
+        run: |
+          set -euo pipefail
+          if ! jq -es '
+            length == 1 and (.[0] |
+              type == "object" and
+              (.encryption_version | type == "string" and length > 0) and
+              (.encrypted_data | type == "string" and length > 0) and
+              (.meta | type == "object") and
+              ((has("version") or has("resources") or has("outputs")) | not)
+            )
+          ' terraform.tfstate >/dev/null 2>&1; then
+            echo "::error::Expected an encrypted OpenTofu state file. Refusing to upload state."
+            exit 1
+          fi
+
       - name: Upload state artifact
-        if: always()
+        id: upload
+        if: always() && steps.encrypted_state.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.state_artifact_name }}
           path: ${{ inputs.working_directory }}/terraform.tfstate
           retention-days: 90
-          overwrite: true
+          overwrite: false
+          if-no-files-found: error
 
-      # Record the latest run id in a repo variable so subsequent plan /
-      # apply runs fetch the post-apply state from this run. Uses
-      # TF_TOKEN_GITHUB because the default GITHUB_TOKEN lacks
-      # variables:write permission.
-      #
-      # IMPORTANT: this step must run on apply *failure* too, as long as
-      # a state file made it to the upload step. tofu writes incremental
-      # state during apply, so even a failing run leaves behind the most
-      # accurate picture of what's now live in GitHub. If we leave the
-      # variable pointing at the previous successful apply, the next run
-      # downloads stale state, re-tries every "create" against resources
-      # the failing run already created, and surfaces 422 / 409 conflicts
-      # that look like phantom drift but are really lost-state echoes.
-      # The hashFiles guard prevents pointing at runs where init or
-      # download failed before state existed at all.
+      # Advance the recorded pointer only after an actual successful upload
+      # and only if the source has not changed. This also preserves partial
+      # state after a failed apply, without pointing at a missing artifact.
       - name: Update latest apply run ID
-        if: always() && hashFiles(format('{0}/terraform.tfstate', inputs.working_directory)) != ''
+        id: publish_pointer
+        if: always() && steps.upload.outcome == 'success'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
+          SOURCE_RUN_ID: ${{ steps.source.outputs.run_id }}
+        with:
+          github-token: ${{ secrets.TF_TOKEN_GITHUB }}
+          script: |
+            const name = process.env.STATE_RUN_ID_VARIABLE;
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            const expected = process.env.SOURCE_RUN_ID;
+            const { data: pending } = await github.rest.actions.getRepoVariable({
+              ...repo,
+              name: name + '_PENDING_APPLY',
+            });
+            if (pending.value !== String(context.runId)) {
+              throw new Error('Pending apply marker changed; refusing to advance the state pointer.');
+            }
+            let current = '';
+            try {
+              const { data } = await github.rest.actions.getRepoVariable({ ...repo, name });
+              current = data.value;
+            } catch (e) {
+              if (e.status !== 404 || expected) throw e;
+            }
+            if (current !== expected) {
+              throw new Error('Recorded state changed during apply; the uploaded artifact is retained, but the newer pointer is left intact. Reconcile state before another apply.');
+            }
+            const variable = { ...repo, name, value: String(context.runId) };
+            if (expected) {
+              await github.rest.actions.updateRepoVariable(variable);
+            } else {
+              await github.rest.actions.createRepoVariable(variable);
+            }
+
+      - name: Clear reconciled apply marker
+        id: clear_pending
+        if: always() && steps.publish_pointer.outcome == 'success'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
@@ -232,29 +357,26 @@ jobs:
           github-token: ${{ secrets.TF_TOKEN_GITHUB }}
           script: |
             const name = process.env.STATE_RUN_ID_VARIABLE;
-            try {
-              await github.rest.actions.createRepoVariable({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                name,
-                value: String(context.runId),
-              });
-            } catch (e) {
-              // Variable already exists: update it.
-              await github.rest.actions.updateRepoVariable({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                name,
-                value: String(context.runId),
-              });
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            const runId = String(context.runId);
+            const { data: pointer } = await github.rest.actions.getRepoVariable({ ...repo, name });
+            const { data: pending } = await github.rest.actions.getRepoVariable({ ...repo, name: name + '_PENDING_APPLY' });
+            if (pointer.value !== runId || pending.value !== runId) {
+              throw new Error('Recorded state or pending marker changed. Refusing to clear the marker.');
             }
+            await github.rest.actions.deleteRepoVariable({ ...repo, name: name + '_PENDING_APPLY' });
 
       # Failure notifier with find-or-create semantics: a subsequent
       # failure comments on the existing open issue rather than filing a
       # new one per run. The hidden HTML marker distinguishes auto-filed
       # issues from human-filed ones that happen to share the label.
       - name: Notify on failure
-        if: always() && (steps.apply.outcome == 'failure' || steps.require_state.outcome == 'failure')
+        if: >-
+          always() && (steps.apply.outcome == 'failure' ||
+          steps.apply.outcome == 'cancelled' ||
+          steps.require_state.outcome == 'failure' ||
+          (steps.apply.outcome == 'success' && steps.clear_pending.outcome != 'success') ||
+          (failure() && steps.artifact_guard.outputs.artifact_exists != 'true'))
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           WORKING_DIRECTORY: ${{ inputs.working_directory }}
@@ -321,7 +443,7 @@ jobs:
       # Auto-close paired to "Notify on failure": when apply succeeds,
       # close any open auto-filed failure issue for this module.
       - name: Auto-close resolved failure issue
-        if: always() && steps.apply.outcome == 'success'
+        if: success() && steps.apply.outcome == 'success' && steps.publish_pointer.outcome == 'success' && steps.clear_pending.outcome == 'success'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           WORKING_DIRECTORY: ${{ inputs.working_directory }}

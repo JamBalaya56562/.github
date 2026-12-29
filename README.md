@@ -13,6 +13,7 @@ This repository holds **org-wide defaults and shared CI** for [aletheia-works](h
 | `.github/workflows/*.yml` | Reusable workflows (`workflow_call`) — `terraform-plan`, `terraform-apply`, `terraform-autofix`, `commitlint`, `claude-review`, `dependency-review`, `dependabot-auto-merge`, `labeler`, `assign` — plus repo-local automations (thin callers such as `dotgithub-claude-review`, `seed-state`, `terraform-state-backup`, `ghqr-weekly`) |
 | `actions/install-playwright/` | Composite action: `playwright install --with-deps` with the apt packages it downloads cached |
 | `infra/github-org/` | OpenTofu config for org-level GitHub settings |
+| `tests/` | Credential-free state workflow regression tests |
 | `infra/dotgithub/` | OpenTofu config for this `.github` repository's own settings |
 | `brand/` | Org icon and shared brand assets |
 | `mise.toml` | Tool versions for ad-hoc local authoring (`opentofu` for `tofu fmt`/`validate`); plan/apply runs in CI |

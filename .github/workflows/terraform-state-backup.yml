@@ -55,6 +55,44 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # An earlier apply may have mutated remote resources before its
+      # encrypted state could be published. Refuse stale-state operations
+      # until an owner has reconciled the recorded state and marker.
+      - name: Guard unresolved apply
+        id: pending_guard
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
+        with:
+          github-token: ${{ secrets.TF_TOKEN_GITHUB }}
+          script: |
+            const name = process.env.STATE_RUN_ID_VARIABLE + '_PENDING_APPLY';
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            try {
+              await github.rest.actions.getRepoVariable({ ...repo, name });
+            } catch (e) {
+              if (e.status !== 404) throw e;
+              await github.rest.actions.listRepoVariables({ ...repo, per_page: 1 });
+              return;
+            }
+            throw new Error(`${name} indicates an unresolved apply. Reconcile the state and clear the marker only after owner verification.`);
+
+      - name: Require a new state artifact
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATE_ARTIFACT_NAME: ${{ inputs.state_artifact_name }}
+        with:
+          script: |
+            const { data } = await github.rest.actions.listWorkflowRunArtifacts({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+              name: process.env.STATE_ARTIFACT_NAME,
+            });
+            if (data.total_count !== 0) {
+              throw new Error('This run already has a state artifact. Start a fresh backup run.');
+            }
+
       - name: Resolve the run holding the state
         id: source
         env:
@@ -87,20 +125,27 @@ jobs:
           LABEL: ${{ inputs.module_label }}
           MODULE_DIR: ${{ inputs.working_directory }}
         run: |
-          echo "::error::The ${ARTIFACT} artifact for run ${RUN_ID} could not be downloaded, so this run cannot renew it${LABEL:+ for ${LABEL}}. Rebuild the state of ${MODULE_DIR} by importing the live resources with the Seed Terraform State workflow, then re-run this one."
+          echo "::error::The ${ARTIFACT} artifact for run ${RUN_ID} could not be downloaded, so this run cannot renew it${LABEL:+ for ${LABEL}}. Retry if transient. If confirmed lost, rebuild the state of ${MODULE_DIR} by importing the live resources with the Seed Terraform State workflow, using start_from_empty_state=true and expected_recovery_source equal to the current run-id repository variable only for the first import. Disable both recovery inputs afterward; then start a fresh backup run."
           exit 1
 
-      # An encrypted state shows only its envelope, so it is checked for
-      # encrypted data; a state written before encryption still has to list
-      # its resources.
+      # Never renew plaintext state in a public artifact. A legacy state
+      # needs an explicitly reviewed migration, not another plaintext copy.
       - name: Verify the state is usable
         run: |
           if [ ! -f ./state-backup/terraform.tfstate ]; then
             echo "::error::Expected ./state-backup/terraform.tfstate after artifact download but the file is missing."
             exit 1
           fi
-          if ! jq -e '(.encrypted_data | type == "string" and length > 0) or (.resources | length > 0)' ./state-backup/terraform.tfstate >/dev/null 2>&1; then
-            echo "::error::State has neither encrypted data nor resources. Refusing to renew the artifact from it."
+          if ! jq -es '
+            length == 1 and (.[0] |
+              type == "object" and
+              (.encryption_version | type == "string" and length > 0) and
+              (.encrypted_data | type == "string" and length > 0) and
+              (.meta | type == "object") and
+              ((has("version") or has("resources") or has("outputs")) | not)
+            )
+          ' ./state-backup/terraform.tfstate >/dev/null 2>&1; then
+            echo "::error::Expected encrypted OpenTofu state. Refusing to renew a plaintext or invalid artifact."
             exit 1
           fi
 
@@ -110,7 +155,8 @@ jobs:
           name: ${{ inputs.state_artifact_name }}
           path: ./state-backup/terraform.tfstate
           retention-days: 90
-          overwrite: true
+          overwrite: false
+          if-no-files-found: error
 
       - name: Point the run-id variable at this run
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0

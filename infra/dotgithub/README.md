@@ -101,15 +101,16 @@ left off.
 When an apply errors out part-way and a resource exists live but is
 absent from state, the next apply will 422 on a uniqueness collision.
 Dispatch `seed-state.yml` for that one resource (same form as the
-bootstrap example above) to import it into state, then re-run the
-apply.
+bootstrap example above) to import it into state, then start a fresh
+apply workflow run.
 
 ## State management
 
 State lives only as the encrypted `terraform-state-dotgithub` GitHub
-Actions artifact (90-day retention). The backup workflow renews that
-artifact weekly and after a successful apply, extending its retention
-window; it does not publish state to Release Assets. A `concurrency`
+Actions artifact (90-day retention). The backup workflow uploads a new artifact weekly and
+after a successful apply, then moves the recorded run-ID variable. The
+recorded artifact retains its original expiry if that variable is not
+updated. State is not published to Release Assets. A `concurrency`
 group keyed on the state artifact name serializes apply / seed-state /
 backup runs against this module so the artifact and the
 `LATEST_APPLY_RUN_ID_DOTGITHUB` repo variable can never be updated by
@@ -117,6 +118,27 @@ two runs at once. Plan only reads the state and runs
 in its own per-PR group. Once the run-id variable is set, plan, apply
 and seed-state fail if its artifact cannot be downloaded instead of
 carrying on with an empty state (see `infra/github-org/README.md`).
+For confirmed state loss, set both recovery inputs as documented there,
+using this module's `LATEST_APPLY_RUN_ID_DOTGITHUB` value. Disable both
+after the first import.
+
+### Interrupted apply
+
+An apply creates a repository variable named after its run-ID pointer with
+the suffix `_PENDING_APPLY` immediately before mutating resources. It is
+cleared only after encrypted state is uploaded and the pointer is
+successfully recorded. If an apply is cancelled or state publication
+fails, seed, apply, plan and backup refuse to proceed while the marker
+exists. The last good artifact remains available.
+
+An owner must inspect the recorded apply run and reconcile its state
+before clearing the marker. If an encrypted state artifact exists for
+that run, verify its provenance and contents privately before updating
+the pointer. If it does not, reconstruct the state under controlled
+maintenance, without concurrent automated applies. Do not clear a marker
+merely to retry a run or delete a downloadable artifact because its key
+is unavailable. Preserve the last good state and recover the passphrase
+or perform an explicitly reviewed migration.
 
 ## File layout
 
@@ -127,5 +149,6 @@ infra/dotgithub/
 ├── variables.tf                # Input variables (just github_owner)
 ├── main.tf                     # github_repository, github_repository_ruleset, github_issue_label
 ├── .terraform.lock.hcl         # Provider version lock (committed)
+├── .gitignore                  # Excludes local provider cache and state
 └── README.md
 ```

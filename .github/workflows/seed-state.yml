@@ -35,11 +35,11 @@ name: Seed Terraform State (import mode)
 #
 # Reusable callers: set working_directory (e.g. infra/github), artifact
 # name and run-id variable to match the target module. Use a separate
-# workflow run for each import into the same artifact; a run ID identifies
-# one immutable state artifact, not a sequence of imports.
+# workflow run for each import into the same artifact. Never chain seed
+# and apply for the same module in a single caller run.
 #
-# After this workflow finishes, run the matching apply (or wait for
-# the next push to trigger it). The resource shows up as already
+# After this workflow finishes, start the matching apply as a new run
+# (or wait for the next push to trigger it). The resource shows up as already
 # managed and the apply proceeds without 422s.
 
 on:
@@ -79,10 +79,15 @@ on:
         type: string
         default: LATEST_APPLY_RUN_ID
       start_from_empty_state:
-        description: "Import into an empty state when the recorded state artifact cannot be downloaded (it expired or was deleted). Every other resource must then be imported again."
+        description: "One-time recovery after confirming the recorded artifact is lost and cannot be downloaded, or its pointer is malformed. Requires expected_recovery_source. Disable for all subsequent imports."
         required: false
         type: boolean
         default: false
+      expected_recovery_source:
+        description: "Exact current value of the lost state run-id repository variable; required only for empty-state recovery."
+        required: false
+        type: string
+        default: ""
 
     secrets:
       TF_TOKEN_GITHUB:
@@ -125,10 +130,15 @@ on:
         type: string
         default: LATEST_APPLY_RUN_ID
       start_from_empty_state:
-        description: "Import into an empty state when the recorded state artifact cannot be downloaded (it expired or was deleted). Every other resource must then be imported again."
+        description: "One-time recovery after confirming the recorded artifact is lost and cannot be downloaded, or its pointer is malformed. Requires expected_recovery_source. Disable for all subsequent imports."
         required: false
         type: boolean
         default: false
+      expected_recovery_source:
+        description: "Exact current value of the lost state run-id repository variable; required only for empty-state recovery."
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -148,6 +158,28 @@ jobs:
     timeout-minutes: 30
 
     steps:
+      # An earlier apply may have mutated remote resources before its
+      # encrypted state could be published. Refuse stale-state operations
+      # until an owner has reconciled the recorded state and marker.
+      - name: Guard unresolved apply
+        id: pending_guard
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
+        with:
+          github-token: ${{ secrets.TF_TOKEN_GITHUB }}
+          script: |
+            const name = process.env.STATE_RUN_ID_VARIABLE + '_PENDING_APPLY';
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            try {
+              await github.rest.actions.getRepoVariable({ ...repo, name });
+            } catch (e) {
+              if (e.status !== 404) throw e;
+              await github.rest.actions.listRepoVariables({ ...repo, per_page: 1 });
+              return;
+            }
+            throw new Error(`${name} indicates an unresolved apply. Reconcile the state and clear the marker only after owner verification.`);
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -198,28 +230,50 @@ jobs:
         env:
           STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
           QUEUED_RUN_ID: ${{ vars[inputs.state_run_id_variable] }}
+          START_FROM_EMPTY_STATE: ${{ inputs.start_from_empty_state }}
+          EXPECTED_RECOVERY_SOURCE: ${{ inputs.expected_recovery_source }}
         with:
           github-token: ${{ secrets.TF_TOKEN_GITHUB }}
           script: |
             const name = process.env.STATE_RUN_ID_VARIABLE;
             const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            const recover = process.env.START_FROM_EMPTY_STATE === 'true';
+            const expectedRecovery = process.env.EXPECTED_RECOVERY_SOURCE || '';
+            if (recover !== Boolean(expectedRecovery)) {
+              throw new Error('Empty-state recovery requires both start_from_empty_state and expected_recovery_source; omit both for normal imports.');
+            }
             let runId = '';
+            let found = false;
             try {
               const { data } = await github.rest.actions.getRepoVariable({ ...repo, name });
               runId = data.value;
-              if (typeof runId !== 'string' || !/^[1-9][0-9]*$/.test(runId)) {
-                throw new Error('Recorded state run ID is invalid.');
-              }
+              found = true;
             } catch (e) {
-              if (e.status !== 404 || process.env.QUEUED_RUN_ID) throw e;
-              // Confirm variables are readable; a permission failure is not
-              // evidence that the state has never been recorded.
+              if (e.status !== 404) throw e;
+              if (process.env.QUEUED_RUN_ID) {
+                throw new Error(`${name} is not a readable repository variable. State pointers must be repository-scoped; check permissions and the variable before retrying.`);
+              }
+              // Confirm variables are readable; do not mistake denied access
+              // for a module with no recorded state.
               await github.rest.actions.listRepoVariables({ ...repo, per_page: 1 });
+            }
+            if (found && (typeof runId !== 'string' || !runId)) {
+              throw new Error(`${name} contains an empty or invalid pointer; correct the repository variable before retrying.`);
+            }
+            if (recover && (!found || runId !== expectedRecovery)) {
+              throw new Error(`${name} no longer matches expected_recovery_source; refusing to reset state. Disable recovery after the first import.`);
+            }
+            const validRunId = /^[1-9][0-9]*$/.test(runId);
+            if (found && !validRunId && !recover) {
+              throw new Error(`${name} is not a valid run ID. Correct it, or explicitly confirm that its state is lost and supply both recovery inputs.`);
             }
             if (runId === String(context.runId)) {
               throw new Error('This run already published state. Start a new workflow run for each import.');
             }
+            // Keep the exact pointer for the final comparison even if the
+            // recorded value is malformed; skip downloading an invalid ID.
             core.setOutput('run_id', runId);
+            core.setOutput('download_run_id', validRunId ? runId : '');
 
       # Never replace an artifact, even if a previous attempt uploaded one
       # but failed before recording it. Use the automatic Actions token.
@@ -236,19 +290,19 @@ jobs:
               name: process.env.STATE_ARTIFACT_NAME,
             });
             if (data.total_count !== 0) {
-              throw new Error('This run already has the state artifact. Start a new workflow run.');
+              throw new Error('This run already has the state artifact. Its import may not have been recorded. Start a new workflow run and repeat the import if needed.');
             }
 
       # Import on top of the last recorded state, not an isolated state.
       - name: Download existing state artifact
         id: state
-        if: steps.source.outputs.run_id != ''
+        if: steps.source.outputs.download_run_id != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.state_artifact_name }}
           path: ${{ inputs.working_directory }}/
-          run-id: ${{ steps.source.outputs.run_id }}
+          run-id: ${{ steps.source.outputs.download_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       # Only explicitly requested recovery may continue after a recorded
@@ -260,7 +314,7 @@ jobs:
           RUN_ID: ${{ steps.source.outputs.run_id }}
           ARTIFACT: ${{ inputs.state_artifact_name }}
         run: |
-          echo "::error::${VARIABLE} points at run ${RUN_ID}, but its ${ARTIFACT} artifact could not be downloaded. Retry if transient; if lost, start a new workflow run with start_from_empty_state=true (under with: for reusable callers), and import every resource in separate runs."
+          echo "::error::${VARIABLE} points at run ${RUN_ID}, but its ${ARTIFACT} artifact could not be downloaded. Retry if transient. If confirmed lost, start a new run with start_from_empty_state=true and expected_recovery_source equal to the current repository variable (under with: for reusable callers). Disable both recovery inputs after the first import; import all remaining resources in separate runs."
           exit 1
 
       - name: Tofu Init

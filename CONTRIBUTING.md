@@ -67,7 +67,7 @@ Each aletheia-works repo uses a shared label taxonomy (`type: *`, `scope: *`, `p
 - Release-note categorization is driven by the same labels via `.github/release.yml`.
 - Contributors do not apply or rename labels in issue/PR UIs for workflow purposes. If a label is needed, add the corresponding automation rule instead.
 
-When changing the label set, update the repo's `infra/github/labels.tf` (Terraform-managed) and re-run the plan/apply workflow — never click-edit labels in the GitHub UI.
+When changing the label set, update the repo's `infra/github/labels.tf` (Terraform-managed) and re-run the plan or start a fresh apply workflow run — never click-edit labels in the GitHub UI.
 
 ## Communication
 
