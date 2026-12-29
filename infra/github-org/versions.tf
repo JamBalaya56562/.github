@@ -10,7 +10,7 @@ terraform {
     # Generic REST client for org APIs the github provider does not cover
     # yet — currently Actions policies (workflow execution protections).
     # Drop it once integrations/github ships an org-level policy resource
-    # (tracked in integrations/terraform-provider-github#3724).
+    # (tracked in integrations/terraform-provider-github#3683).
     restapi = {
       source  = "Mastercard/restapi"
       version = "~> 3.0"

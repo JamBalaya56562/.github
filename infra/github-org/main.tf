@@ -160,7 +160,7 @@ resource "github_actions_organization_workflow_permissions" "this" {
 # the reusable workflow it calls.
 #
 # integrations/github has no resource for org Actions policies yet
-# (integrations/terraform-provider-github#3724), so these go through the
+# (integrations/terraform-provider-github#3683), so these go through the
 # REST API with Mastercard/restapi. Migrate to the native resource once
 # it exists: import the policy IDs and remove these blocks.
 #
