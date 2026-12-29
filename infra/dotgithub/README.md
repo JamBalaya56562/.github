@@ -22,7 +22,7 @@ All resources live in `main.tf`.
 | Resource | Notes |
 |---|---|
 | `github_repository` (`this`) | The `.github` repo itself — description, topics, feature toggles, merge strategy, `delete_branch_on_merge`, `web_commit_signoff_required`. Carries `lifecycle { prevent_destroy = true }` |
-| `github_repository_ruleset` (`main`) | Phase 1 baseline mirrored from vivarium — required reviews, required `Commitlint` status check, signed commits, linear history, no force pushes; the repository admin role bypasses it |
+| `github_repository_ruleset` (`main`) | Phase 1 baseline mirrored from vivarium — required review-thread resolution, required `Commitlint` and `review / review` status checks, signed commits, linear history, no force pushes; the repository admin role bypasses it |
 | `github_issue_label` (`labels`) | The `type:` / `scope:` / `priority:` / `status:` / `ai:` labels, with the same colours and descriptions as vivarium |
 
 CODEOWNERS lives at `.github/CODEOWNERS` as a regular committed file,
@@ -66,6 +66,56 @@ and the lock file. For a manual constraint change, run
 lock checksums for the supported platforms with `tofu providers lock`,
 and commit the lock alongside the constraint. Do not run local plan or
 apply; check the current commit's Plan job before merging.
+
+### Claude review gate
+
+The required `review / review` check waits for the shared Claude review to
+finish and post findings on an eligible PR. Resolve its review threads
+before merging. Ineligible authors and drafts skip the job, and an
+unchanged, previously reviewed diff can skip the review. A confirmed
+Claude usage or rate limit allows the check to succeed with an explicit
+uncompleted-review notice; it does not mean the code was reviewed.
+Other failures remain blocking.
+
+Do not re-run a review for an old PR head. Re-runs retain their original
+event and commit, and the PR-wide concurrency group intentionally cancels
+in-flight reviews to save usage. Before re-running, compare the run's
+head SHA with the current PR head SHA. If an older re-run cancels the
+current review, re-run the cancelled run for the **current** head, not
+the old usage-limit attempt. Fix external problems (such as authentication
+or CLI installation) before retrying the current head.
+
+If the organization Actions event policy for
+`dotgithub-claude-review.yml` is missing or no longer permits
+`pull_request_target`, a review check may never be reported, even on a
+bot PR. Before restoring the policy, an organization owner must freeze
+changes affecting the org module and disable and drain both
+`org-terraform-apply.yml` and `org-terraform-state-backup.yml`.
+Follow the [organization recovery procedure](../github-org/README.md#interrupted-apply),
+including its stop-and-migrate rule for replaced resources, verification,
+and safe re-enablement steps. Restore only the narrowly scoped policy,
+then obtain a fresh eligible run for the current head.
+
+Because the review runs using the base branch workflow, a defect in that
+workflow can also block the PR that fixes it. Only an organization owner
+should coordinate a narrowly scoped, independently reviewed corrective PR
+using the existing repository-admin bypass if the required check cannot
+run correctly. Verify other applicable checks and, if the changed files
+trigger an OpenTofu Plan, verify its current-head result before merging.
+A repair limited to the Claude review workflow does not trigger a Plan.
+Never bypass applicable state or plan verification, or use this exception
+for routine changes. Verify a fresh ordinary review after the repair.
+Do not disable required checks to work around routine failures.
+
+Open PRs intended for merge to `main` against `main` from the start.
+Retargeting a PR can change its diff without changing the head SHA:
+the review caller does not run on the `edited` event, and its history
+marker identifies the reviewed head, not the original base. Re-running or
+reopening the same PR alone can therefore skip review of the new diff.
+If a PR was retargeted, do not rely on the old green check. Turn off its
+auto-merge and use a replacement PR targeting `main`; carry forward
+applicable unresolved findings and verify a freshly completed full review
+of the replacement before merging or enabling auto-merge.
 
 ### First-time bootstrap (import existing repo)
 

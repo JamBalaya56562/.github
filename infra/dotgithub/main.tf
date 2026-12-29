@@ -70,11 +70,11 @@ resource "github_repository_dependabot_security_updates" "this" {
 
 # ─── Branch ruleset ──────────────────────────────────────────────────
 #
-# Mirrors vivarium/infra/github/main.tf so contributor expectations are
-# uniform across repos. No approving review is required: the rule only
-# ever gated Dependabot, whose pull requests dependabot-auto-merge.yml
-# now merges once the checks pass. The repository admin role can bypass
-# the ruleset so a maintainer can merge their own pull request.
+# No approving review is required: normal PRs can merge once the required
+# checks pass and review threads are resolved. The repository-admin role
+# retains the existing bypass for exceptional, owner-coordinated recovery
+# when a required check cannot run correctly. See the module README;
+# merging an ordinary PR does not require bypassing the ruleset.
 
 resource "github_repository_ruleset" "main" {
   name        = "main"
@@ -119,6 +119,14 @@ resource "github_repository_ruleset" "main" {
 
       required_check {
         context        = "Commitlint"
+        integration_id = 15368
+      }
+
+      # Wait for the Claude review to finish and post findings before
+      # evaluating review-thread resolution. Ineligible PRs intentionally
+      # skip; confirmed usage limits are reported as uncompleted reviews.
+      required_check {
+        context        = "review / review"
         integration_id = 15368
       }
     }
