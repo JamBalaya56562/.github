@@ -1,0 +1,41 @@
+name: OpenTofu OIDC read-only probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    if: github.repository == 'aletheia-works/.github' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: opentofu-oidc-probe
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: latest
+          tofu_wrapper: false
+      - name: Mint restricted GitHub App token using OIDC
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.TOFU_OIDC_PROBE_CLIENT_ID }}
+          owner: aletheia-works
+          repositories: .github
+          permission-organization-administration: read
+          permission-members: read
+          permission-administration: read
+      - name: Verify read-only GitHub API and OpenTofu import plan
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+        run: bash .github/scripts/opentofu-oidc-probe.sh
