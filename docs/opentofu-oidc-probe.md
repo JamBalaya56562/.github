@@ -11,6 +11,7 @@ only on this repository (`.github`). Disable webhooks. Grant it only:
 
 - Organization Administration: read
 - Organization Members: read
+- Custom organization roles: read (not Custom repository roles)
 - Repository Administration: read
 - Metadata: read (automatic)
 
@@ -24,24 +25,51 @@ and an owner reviewer. Dispatch the workflow on main.
 
 - [GitHub App workload federation](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/workload-federation-in-github-apps)
 - [Deployment environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+- [Organization roles API permission](https://docs.github.com/en/rest/orgs/organization-roles#get-all-organization-roles-for-an-organization)
 
-The probe explicitly requests only read permissions, tests the API
-endpoints used by the organization and repository configurations, and
-attempts an isolated three-resource OpenTofu import-only plan. Its logs
-contain only check labels and a fixed summary; the temporary module and
-logs are removed. It does not use or store the production state key.
+The probe verifies the installation repository scope, attempts selected
+organization and repository reads, inspects selected managed fields,
+and runs an isolated import-only plan for the organization settings,
+Actions permissions and default workflow permissions. It uses the
+reviewed provider lock from `infra/dotgithub` with read-only
+initialization; no separate version constraint is maintained.
+
+Probe diagnostics contain fixed labels and summaries, never raw GitHub
+responses, CLI errors or plan output. Temporary files are removed.
+This does not use the production state key.
 
 ## Limits and next step
 
-The organization Actions event-policy GET API currently documents
-Administration **write** as necessary, even for reads. A read-only
-probe may therefore be unable to read these policies. Do not assume it
-proves the complete existing module or apply is supported. Do not grant
-write permissions simply to make the probe pass.
+The Actions event-policy list GET API documents organization
+Administration **write** even for reads. An explicit integration
+permission denial is an expected limit; network, rate-limit and other
+failures are inconclusive and fail the probe. For the event-policy read,
+the probe logs a validated HTTP status when available and distinguishes
+retryable service, timeout and rate-limit failures from other 4xx
+responses that require configuration review.
+The individual ruleset GET
+does not expose bypass actors without write access. Selected repository
+settings may also be unavailable in the response. These limits are reported
+separately; a completed probe does not prove full read or apply support.
 
-[API permission reference](https://docs.github.com/en/rest/actions/policies)
+The probe does not test all managed resources, including organization
+memberships and role assignments, team memberships and team repository
+grants, repository security-update settings, issue labels and individual
+Actions event policies. The three-resource import plan is not a plan for
+either production module.
 
-Verify the token's actual capabilities and separately review any
-broader permissions and the exact production workflow trust policy
-before replacing the existing token. Keep the current encrypted state
-and credentials unchanged throughout this experiment.
+- [Actions policies API permission reference](https://docs.github.com/en/rest/actions/policies)
+- [Repository ruleset API permission reference](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)
+
+Verify actual token capabilities and separately review any broader
+permissions and the exact production workflow trust policy before replacing
+the existing token. Do not grant write permissions just to make the probe
+pass. Keep the existing encrypted state and credentials unchanged.
+
+## Regression tests
+
+Run `bash tests/opentofu-oidc-probe.test.sh` with Bash, Mike Farah yq v4
+and jq 1.6 or later. The test workflow uses fake GitHub CLI and OpenTofu
+executables, not real credentials or state. It parses the path-label
+configuration with yq and verifies the literal CI script glob using jq,
+including mixed rules, narrower and malformed fixtures.

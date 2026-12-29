@@ -33,6 +33,7 @@ jobs:
           repositories: .github
           permission-organization-administration: read
           permission-members: read
+          permission-organization-custom-org-roles: read
           permission-administration: read
       - name: Verify read-only GitHub API and OpenTofu import plan
         env:
