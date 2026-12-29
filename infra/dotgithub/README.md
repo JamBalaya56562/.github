@@ -33,7 +33,7 @@ needing the tofu apply pipeline.
 ## CI workflows
 
 This module is operated **exclusively from GitHub Actions** — there is
-no local `tofu` workflow. Plan / apply / autofix all go through thin
+no local plan or apply workflow. Plan / apply / autofix all go through thin
 callers of the reusable workflows in `.github/workflows/`.
 
 | File | Purpose |
@@ -57,6 +57,14 @@ for the isolation rationale.
 Edit the `.tf` files on a branch and open a PR. CI runs `tofu plan` and
 posts the diff as a PR comment; merging to `main` triggers
 `tofu apply` automatically.
+
+Provider versions are pinned in the committed `.terraform.lock.hcl`.
+Dependabot uses the OpenTofu ecosystem to update provider constraints
+and the lock file. For a manual constraint change, run
+`tofu init -backend=false -upgrade` in this directory, regenerate the
+lock checksums for the supported platforms with `tofu providers lock`,
+and commit the lock alongside the constraint. Do not run local plan or
+apply; check the current commit's Plan job before merging.
 
 ### First-time bootstrap (import existing repo)
 
@@ -118,5 +126,6 @@ infra/dotgithub/
 ├── providers.tf                # GitHub provider config
 ├── variables.tf                # Input variables (just github_owner)
 ├── main.tf                     # github_repository, github_repository_ruleset, github_issue_label
+├── .terraform.lock.hcl         # Provider version lock (committed)
 └── README.md
 ```

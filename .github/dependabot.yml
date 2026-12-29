@@ -32,7 +32,7 @@ updates:
     open-pull-requests-limit: 5
 
   # ─── OpenTofu providers ──────────────────────
-  - package-ecosystem: "terraform"
+  - package-ecosystem: "opentofu"
     directories:
       - "/infra/dotgithub"
       - "/infra/github-org"
