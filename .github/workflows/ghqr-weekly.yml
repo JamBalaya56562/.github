@@ -30,6 +30,7 @@ jobs:
   scan:
     name: Scan aletheia-works
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # Skip on forks: the schedule trigger fires in any fork that has
     # Actions enabled, but forks do not carry the TF_TOKEN_GITHUB secret
     # so the run would only generate noise.
@@ -37,7 +38,7 @@ jobs:
 
     # Pin every step to a dedicated tmp directory so the install /
     # scan / upload trio agree on where the report files live. Without
-    # this, install.sh writes the binary into whatever cwd the shell
+    # this, installation writes the binary into whatever cwd the shell
     # happens to start in and upload-artifact's glob resolves relative
     # to the workspace root via its own logic — the two diverged on
     # the hosted runner and produced "No files were found".
@@ -59,11 +60,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # The upstream install.sh expects jq/unzip/wget. ubuntu-latest
-          # ships all three, so we can stream it through bash directly.
-          # install.sh drops the binary in the current directory, which
-          # is /tmp/ghqr thanks to defaults.run.working-directory above.
-          bash -c "$(curl -fsSL https://raw.githubusercontent.com/microsoft/ghqr/main/scripts/install.sh)"
+          # Pin the official release and independently reviewed archive digest.
+          # Update both together when adopting a new release.
+          version='v.0.7.1'
+          archive='ghqr-linux-amd64.zip'
+          sha256='818cfabdbfaa325ce4e08e6e101ead4d711485f61f4bf5a65cf6302302039102'
+          gh release download "$version" --repo microsoft/ghqr --pattern "$archive"
+          printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -
+          unzip -p "$archive" bin/linux_amd64/ghqr > ghqr
+          chmod +x ghqr
           ./ghqr --version
 
       - name: Run scan
