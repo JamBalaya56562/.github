@@ -173,7 +173,7 @@ or perform an explicitly reviewed migration.
 
 ## File layout
 
-```
+```text
 infra/github-org/
 ├── versions.tf                 # OpenTofu and provider versions
 ├── providers.tf                # GitHub provider config

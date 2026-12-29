@@ -19,7 +19,7 @@ can move quickly:
 
 <!-- 1–3 bullets on what this PR changes and why. -->
 
-Closes #<issue-number>.
+Closes #ISSUE_NUMBER.
 
 ## Verification
 

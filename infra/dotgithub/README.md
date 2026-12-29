@@ -142,7 +142,7 @@ or perform an explicitly reviewed migration.
 
 ## File layout
 
-```
+```text
 infra/dotgithub/
 ├── versions.tf                 # OpenTofu and provider versions
 ├── providers.tf                # GitHub provider config

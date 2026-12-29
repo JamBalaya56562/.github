@@ -1,12 +1,18 @@
-# Tool versions for ad-hoc local authoring in this repo.
+# Tool versions for local authoring and the Markdown lint CI job.
 #
 # Plan / apply / fmt for `infra/github-org/` and `infra/dotgithub/` run
 # in CI (see `.github/workflows/org-terraform-*.yml` and
-# `.github/workflows/dotgithub-terraform-*.yml`); both CI and this file
-# track `latest` so local `tofu fmt` / `tofu validate` always matches
-# what CI runs. Per-repo language runtimes (python, ruby, php, rust, …)
+# `.github/workflows/dotgithub-terraform-*.yml`). Both CI and this file
+# track `latest` for OpenTofu; the Markdown lint job installs rumdl from
+# this file. This intentionally follows new tool releases automatically.
+# Refresh local tools before diagnosing a CI lint difference.
+#
+# Per-repo language runtimes (python, ruby, php, rust, …)
 # live in each consumer repo's own `mise.toml` — see vivarium/mise.toml
 # for the richer pin set.
 
 [tools]
 opentofu = "latest"
+arbitre = "latest"
+rumdl = "latest"
+shellcheck = "latest"

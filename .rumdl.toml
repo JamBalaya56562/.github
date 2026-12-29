@@ -1,0 +1,9 @@
+[global]
+# Keep existing prose line wrapping; GitHub renders long source lines normally.
+disable = ["MD013"]
+respect-gitignore = true
+flavor = "gfm"
+
+[per-file-ignores]
+# Pull request titles supply the heading; the body template starts with H2s.
+".github/PULL_REQUEST_TEMPLATE.md" = ["MD041"]
