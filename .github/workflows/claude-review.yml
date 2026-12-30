@@ -152,7 +152,7 @@ jobs:
           echo "Scope: $scope${last:+, last reviewed $last}" | tee -a "$GITHUB_STEP_SUMMARY"
 
       # The CLI that the action's latest release installs is older than
-      # 2.1.354, which Opus 5.6 needs.
+      # 2.1.354, which Sonnet 5.6 needs.
       - name: Install Claude Code
         id: cli
         if: steps.input.outputs.scope != 'none'
@@ -188,7 +188,7 @@ jobs:
           # the action keeps a token. No settings, hooks or CLAUDE.md of either
           # checkout are loaded.
           claude_args: |
-            --model claude-opus-5-6
+            --model claude-sonnet-5-6
             --effort high
             --permission-mode dontAsk
             --setting-sources user
