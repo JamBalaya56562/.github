@@ -124,27 +124,36 @@ removal. The token expires automatically.
 
 ## Manual state backup pilot
 
-After the isolated Variables probe succeeds, the same trusted entrypoint
-can dispatch either `backup-github-org` or `backup-dotgithub`. These
-are real state backup operations, not read-only experiments. Run only
-after reviewing the selected module and its current recorded state.
+After the isolated Variables probe succeeds, register a separate policy
+for the existing Org Terraform State Backup workflow:
+`.github/workflows/org-terraform-state-backup.yml`, branch `main`,
+event `workflow_dispatch`. Its optional `use_oidc` input selects the
+local OIDC-only job instead of the legacy PAT job. The default,
+scheduled and post-apply paths remain unchanged.
 
-The reusable backup uses the same module concurrency, encrypted
-artifact validation, 90-day renewal and pointer re-check as the existing
-PAT-based callers. It uses the repository's automatic token to copy the
-encrypted artifact and a short-lived App token restricted to
-`.github` Variables write to read and advance the pointer. It does not
-decrypt state or run OpenTofu, and it leaves any pending apply marker
-unchanged. The App token is revoked at the end of the job.
+This is a real state backup operation, not a read-only experiment.
+Run only after reviewing the current recorded organization state.
+The OIDC job uses the same module concurrency, encrypted artifact
+validation, 90-day renewal and pointer re-check as the existing
+PAT job. The automatic repository token copies the encrypted
+artifact; a short-lived App token restricted to `.github` Variables
+write reads and advances the pointer. It does not decrypt state or
+run OpenTofu, and leaves the pending apply marker unchanged.
+The App token is revoked at the end of the job.
 
-The OIDC path rejects any other entrypoint, event, branch or module
-target. It does not accept the legacy PAT as a fallback. The scheduled
-and post-apply backup callers are unchanged until the manual pilot
-is verified. Older callers must still pass their PAT and grant
-Contents read and Actions write; they do not need OIDC permission.
+Both authentication modes are triggered by the same existing caller
+and use the same concurrency group. Disabling and draining that
+caller during recovery therefore stops both modes. Follow the module's
+existing recovery instructions before any manual pointer edits.
+
+The OIDC job rejects other entrypoints, events, branches and state
+targets. It cannot receive a legacy PAT. The released reusable
+backup workflow retains its existing permission cap and interface;
+the local OIDC path requests only its explicitly required permissions.
 
 Before dispatching, check that the current artifact exists and avoid
 manual pointer edits while any apply or backup is queued or running.
-Verify the newly uploaded encrypted artifact and the pointer after
-the run. Do not delete the previous artifact or the existing PAT
-during this pilot.
+Verify the newly uploaded encrypted artifact and pointer after the
+run. Do not delete the previous artifact or the existing PAT during
+this pilot. The dotgithub and other callers remain on their existing
+path until the organization backup is verified.

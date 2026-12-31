@@ -34,18 +34,14 @@ on:
         type: string
         required: false
         default: infra/github
-      use_oidc:
-        description: "Use the verified .github main-only manual OIDC entrypoint instead of the legacy PAT."
-        type: boolean
-        default: false
     secrets:
       TF_TOKEN_GITHUB:
-        description: "Legacy PAT with variables:write. Required unless use_oidc is true."
-        required: false
+        description: "PAT with variables:write, used to move the run-id variable to this run. The automatic GITHUB_TOKEN cannot write repo variables."
+        required: true
 
-# Callers must explicitly grant contents:read and actions:write.
-# Only the trusted OIDC caller also grants id-token:write. Do not request
-# it unconditionally here: older callers cannot elevate permissions.
+permissions:
+  contents: read
+  actions: write # Required to read the state artifact and re-upload it.
 
 # Same key the apply and seed workflows use, so a backup never runs while
 # this module's state is being written.
@@ -57,56 +53,8 @@ jobs:
   backup:
     name: Renew the state artifact
     runs-on: ubuntu-latest
-    timeout-minutes: 15
 
     steps:
-      - name: Validate backup authentication
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          USE_OIDC: ${{ inputs.use_oidc }}
-          HAS_LEGACY_TOKEN: ${{ secrets.TF_TOKEN_GITHUB != '' }}
-          STATE_ARTIFACT_NAME: ${{ inputs.state_artifact_name }}
-          STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
-          MODULE_DIR: ${{ inputs.working_directory }}
-        with:
-          script: |
-            if (process.env.USE_OIDC !== 'true') {
-              if (process.env.HAS_LEGACY_TOKEN !== 'true') throw new Error('Missing backup PAT');
-              return;
-            }
-            if (process.env.HAS_LEGACY_TOKEN === 'true') throw new Error('OIDC must not use a PAT fallback');
-            if (context.repo.owner !== 'aletheia-works' || context.repo.repo !== '.github' ||
-                context.eventName !== 'workflow_dispatch' || context.ref !== 'refs/heads/main' ||
-                process.env.GITHUB_WORKFLOW_REF !== 'aletheia-works/.github/.github/workflows/opentofu.yml@refs/heads/main') {
-              throw new Error('OIDC backup requires the trusted main-only manual entrypoint');
-            }
-            const targets = {
-              'infra/github-org': ['terraform-state', 'LATEST_APPLY_RUN_ID'],
-              'infra/dotgithub': ['terraform-state-dotgithub', 'LATEST_APPLY_RUN_ID_DOTGITHUB'],
-            };
-            const target = targets[process.env.MODULE_DIR];
-            if (!Array.isArray(target) || target[0] !== process.env.STATE_ARTIFACT_NAME ||
-                target[1] !== process.env.STATE_RUN_ID_VARIABLE) {
-              throw new Error('Unexpected OIDC state target');
-            }
-
-      - name: Checkout trusted OIDC helper
-        if: inputs.use_oidc
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - name: Mint scoped OIDC backup token
-        if: inputs.use_oidc
-        id: oidc
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          CLIENT_ID: ${{ vars.BOT_CLIENT_ID }}
-        with:
-          script: |
-            await require('./.github/scripts/opentofu-oidc-variables.cjs').mintVariablesToken({ core, env: process.env, fetch });
-
       # Renewal copies the recorded encrypted artifact, without mutating
       # remote resources or clearing any pending marker. Keep the lease
       # alive while an apply awaits reconciliation; disable and drain both
@@ -117,7 +65,7 @@ jobs:
         env:
           STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
         with:
-          github-token: ${{ inputs.use_oidc && steps.oidc.outputs.token || secrets.TF_TOKEN_GITHUB }}
+          github-token: ${{ secrets.TF_TOKEN_GITHUB }}
           script: |
             const name = process.env.STATE_RUN_ID_VARIABLE + '_PENDING_APPLY';
             const repo = { owner: context.repo.owner, repo: context.repo.repo };
@@ -154,7 +102,7 @@ jobs:
           STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
           QUEUED_RUN_ID: ${{ vars[inputs.state_run_id_variable] }}
         with:
-          github-token: ${{ inputs.use_oidc && steps.oidc.outputs.token || secrets.TF_TOKEN_GITHUB }}
+          github-token: ${{ secrets.TF_TOKEN_GITHUB }}
           script: |
             const name = process.env.STATE_RUN_ID_VARIABLE;
             const repo = { owner: context.repo.owner, repo: context.repo.repo };
@@ -242,7 +190,7 @@ jobs:
           SOURCE_RUN_ID: ${{ steps.source.outputs.run_id }}
           VARIABLE: ${{ inputs.state_run_id_variable }}
         with:
-          github-token: ${{ inputs.use_oidc && steps.oidc.outputs.token || secrets.TF_TOKEN_GITHUB }}
+          github-token: ${{ secrets.TF_TOKEN_GITHUB }}
           script: |
             const name = process.env.VARIABLE;
             const expected = process.env.SOURCE_RUN_ID;
@@ -263,15 +211,4 @@ jobs:
               repo: context.repo.repo,
               name,
               value: `${context.runId}`,
-            });
-
-      - name: Revoke OIDC backup token
-        if: always() && inputs.use_oidc && steps.oidc.outputs.token != ''
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          BACKUP_TOKEN: ${{ steps.oidc.outputs.token }}
-        with:
-          script: |
-            await require('./.github/scripts/opentofu-oidc-variables.cjs').revokeVariablesToken({
-              core, token: process.env.BACKUP_TOKEN, fetch,
             });

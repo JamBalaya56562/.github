@@ -9,6 +9,9 @@ on:
       - ".github/workflows/dotgithub-terraform-apply.yml"
       - ".github/workflows/terraform-plan.yml"
       - ".github/workflows/terraform-state-backup.yml"
+      - ".github/workflows/org-terraform-state-backup.yml"
+      - ".github/workflows/terraform-state-backup-oidc.yml"
+      - ".github/workflows/opentofu.yml"
       - ".github/workflows/test-state-workflows.yml"
       - "tests/state-workflows.test.cjs"
   push:
@@ -20,9 +23,16 @@ on:
       - ".github/workflows/dotgithub-terraform-apply.yml"
       - ".github/workflows/terraform-plan.yml"
       - ".github/workflows/terraform-state-backup.yml"
+      - ".github/workflows/org-terraform-state-backup.yml"
+      - ".github/workflows/terraform-state-backup-oidc.yml"
+      - ".github/workflows/opentofu.yml"
       - ".github/workflows/test-state-workflows.yml"
       - "tests/state-workflows.test.cjs"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
