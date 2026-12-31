@@ -95,3 +95,29 @@ and jq 1.6 or later. The test workflow uses fake GitHub CLI and OpenTofu
 executables, not real credentials or state. It parses the path-label
 configuration with yq and verifies the literal CI script glob using jq,
 including mixed rules, narrower and malformed fixtures.
+
+## Isolated repository variables probe
+
+The proved read-only probe does not establish access to the state pointer
+and pending-apply repository variables. The manual `variables-probe`
+operation requests an installation token for `.github` alone with
+`actions_variables: write` via the [documented OIDC REST exchange](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/workload-federation-in-github-apps#using-the-rest-api-directly).
+The Variables API supports installation tokens. The permission key
+`actions_variables` is corroborated by public GitHub App API metadata
+and [GitHub's fine-grained permission table](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
+The official token-creation action and documented access-token request
+schema do not currently list a Variables input/property. This operation
+tests scoped issuance and fails closed if the requested grant is rejected,
+missing or broader than intended. It never requests an unrestricted token.
+
+An owner must approve Repository Variables read and write for the existing
+App installation before executing this operation. The probe creates one
+unique disposable variable, reads it, updates it and reads it again.
+It does not read or modify actual state pointers, pending markers,
+state artifacts or production credentials. The separate always-run
+cleanup checks a per-run random ownership marker before deletion,
+including after an ambiguous create response, and revokes the token
+even if cleanup fails. Force-cancellation or runner loss can prevent
+cleanup; inspect only the named disposable variable and compare its value with
+the non-secret ownership marker logged before creation before any manual
+removal. The token expires automatically.

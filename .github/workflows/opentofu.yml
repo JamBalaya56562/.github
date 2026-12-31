@@ -2,12 +2,20 @@ name: OpenTofu
 
 on:
   workflow_dispatch:
+    inputs:
+      operation:
+        description: Isolated verification to run
+        type: choice
+        options:
+          - read-probe
+          - variables-probe
+        default: read-probe
 
 permissions: {}
 
 jobs:
   probe:
-    if: github.repository == 'aletheia-works/.github' && github.ref == 'refs/heads/main'
+    if: github.repository == 'aletheia-works/.github' && github.ref == 'refs/heads/main' && inputs.operation == 'read-probe'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: opentofu-oidc-probe
@@ -43,3 +51,46 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           GITHUB_TOKEN: ${{ steps.app.outputs.token }}
         run: bash .github/scripts/opentofu-oidc-probe.sh
+
+  variables-probe:
+    if: github.repository == 'aletheia-works/.github' && github.ref == 'refs/heads/main' && inputs.operation == 'variables-probe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: opentofu-oidc-probe
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Mint scoped OIDC repository variables token
+        id: variables-token
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CLIENT_ID: ${{ vars.BOT_CLIENT_ID }}
+        with:
+          script: |
+            await require('./.github/scripts/opentofu-oidc-variables.cjs').mint({ core, context, env: process.env, fetch });
+      - name: Verify scoped OIDC repository variables
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PROBE_TOKEN: ${{ steps.variables-token.outputs.token }}
+          PROBE_NAME: ${{ steps.variables-token.outputs.name }}
+          PROBE_MARKER: ${{ steps.variables-token.outputs.marker }}
+          PROBE_SCOPED: ${{ steps.variables-token.outputs.scoped }}
+        with:
+          script: |
+            await require('./.github/scripts/opentofu-oidc-variables.cjs').probe({ core, context, env: process.env, fetch });
+      - name: Clean up probe and revoke token
+        if: always() && steps.variables-token.outputs.token != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PROBE_TOKEN: ${{ steps.variables-token.outputs.token }}
+          PROBE_NAME: ${{ steps.variables-token.outputs.name }}
+          PROBE_MARKER: ${{ steps.variables-token.outputs.marker }}
+          PROBE_SCOPED: ${{ steps.variables-token.outputs.scoped }}
+        with:
+          script: |
+            await require('./.github/scripts/opentofu-oidc-variables.cjs').cleanup({ core, context, env: process.env, fetch });
