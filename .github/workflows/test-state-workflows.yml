@@ -5,6 +5,9 @@ on:
     paths:
       - ".github/workflows/seed-state.yml"
       - ".github/workflows/terraform-apply.yml"
+      - ".github/workflows/terraform-apply-oidc.yml"
+      - ".github/scripts/opentofu-oidc-apply.sh"
+      - "tests/opentofu-oidc-apply.test.sh"
       - ".github/workflows/org-terraform-apply.yml"
       - ".github/workflows/dotgithub-terraform-apply.yml"
       - ".github/workflows/terraform-plan.yml"
@@ -20,6 +23,9 @@ on:
     paths:
       - ".github/workflows/seed-state.yml"
       - ".github/workflows/terraform-apply.yml"
+      - ".github/workflows/terraform-apply-oidc.yml"
+      - ".github/scripts/opentofu-oidc-apply.sh"
+      - "tests/opentofu-oidc-apply.test.sh"
       - ".github/workflows/org-terraform-apply.yml"
       - ".github/workflows/dotgithub-terraform-apply.yml"
       - ".github/workflows/terraform-plan.yml"
@@ -48,3 +54,8 @@ jobs:
         with:
           persist-credentials: false
       - run: node --test tests/state-workflows.test.cjs
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: latest
+          tofu_wrapper: false
+      - run: bash tests/opentofu-oidc-apply.test.sh

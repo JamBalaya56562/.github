@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Only the fixed reviewed-main dotgithub module may reach this script.
+# The saved plan remains on the ephemeral runner and is never uploaded.
+umask 077
+export TF_IN_AUTOMATION=true TF_LOG=OFF
+fail() { printf '::error::%s (raw response withheld).\n' "$1"; exit 1; }
+[[ "${GITHUB_REPOSITORY:-}" == 'aletheia-works/.github' &&
+   "${GITHUB_REF:-}" == 'refs/heads/main' &&
+   "${GITHUB_WORKFLOW_REF:-}" == 'aletheia-works/.github/.github/workflows/dotgithub-terraform-apply.yml@refs/heads/main' ]] || fail 'Unexpected Apply entrypoint'
+[[ "${GITHUB_EVENT_NAME:-}" == push || "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ]] || fail 'Unexpected Apply event'
+[[ "${PWD##*/}" == dotgithub && -n "${GH_TOKEN:-}" && -n "${RUNNER_TEMP:-}" ]] || fail 'Unexpected module or missing token'
+[[ "${TF_STATE_PASSPHRASE:-}" =~ ^[0-9a-f]{64}$ ]] || fail 'Missing or invalid state passphrase'
+[[ -f terraform.tfstate && ! -L terraform.tfstate ]] || fail 'Encrypted state file missing'
+if ! jq -es '
+  length == 1 and (.[0] | type == "object" and
+    (.encryption_version | type == "string" and length > 0) and
+    (.encrypted_data | type == "string" and length > 0) and
+    (.meta | type == "object") and
+    ((has("version") or has("resources") or has("outputs")) | not))
+' terraform.tfstate >/dev/null 2>&1; then
+  fail 'Expected encrypted recorded state'
+fi
+plan_dir="$RUNNER_TEMP/dotgithub-oidc-apply"
+plan="$plan_dir/plan"
+export GITHUB_TOKEN="$GH_TOKEN" REST_API_BEARER="$GH_TOKEN"
+TF_ENCRYPTION="$(cat <<EOF
+key_provider "pbkdf2" "state" {
+  passphrase = "${TF_STATE_PASSPHRASE}"
+}
+method "aes_gcm" "state" {
+  keys = key_provider.pbkdf2.state
+}
+state {
+  method = method.aes_gcm.state
+}
+plan {
+  method = method.aes_gcm.state
+}
+EOF
+)"
+export TF_ENCRYPTION
+unset TF_STATE_PASSPHRASE
+
+case "${1:-}" in
+  prepare)
+    # Check scope with the same provider token before marking Apply pending.
+    # Do not introduce a second network failure point after the marker.
+    if ! repos="$(gh api --method GET installation/repositories --paginate --jq '.repositories[].full_name' 2>/dev/null)"; then
+      fail 'Could not verify Apply token repository scope'
+    fi
+    [[ "$repos" == 'aletheia-works/.github' ]] || fail 'Unexpected Apply token repository scope'
+    [[ "${REQUIRE_NO_CHANGES:-}" == true || "${REQUIRE_NO_CHANGES:-}" == false ]] || fail 'Invalid no-change gate'
+    mkdir -m 700 "$plan_dir" || fail 'Saved Plan directory already exists'
+    if ! tofu init -input=false -lockfile=readonly -no-color > "$plan_dir/init.log" 2>&1; then
+      fail 'OpenTofu initialization failed'
+    fi
+    if ! tofu validate -no-color > "$plan_dir/validate.log" 2>&1; then
+      fail 'OpenTofu validation failed'
+    fi
+    code=0
+    tofu plan -input=false -no-color -detailed-exitcode -out="$plan" -var=github_owner=aletheia-works > "$plan_dir/plan.log" 2>&1 || code=$?
+    [[ "$code" == 0 || "$code" == 2 ]] || fail 'OpenTofu Plan failed'
+    [[ -f "$plan" && ! -L "$plan" ]] || fail 'Saved Plan missing'
+    if [[ "$REQUIRE_NO_CHANGES" == true && "$code" != 0 ]]; then
+      fail 'Initial OIDC Apply requires a no-change Plan'
+    fi
+    printf 'PASS: saved Plan (exit %s)\n' "$code"
+    ;;
+  apply)
+    [[ -f "$plan" && ! -L "$plan" ]] || fail 'Saved Plan missing'
+    if ! tofu apply -input=false -no-color "$plan" > "$plan_dir/apply.log" 2>&1; then
+      fail 'OpenTofu Apply failed; reconcile the pending state'
+    fi
+    echo 'PASS: saved Plan applied'
+    ;;
+  *) fail 'Unknown Apply stage' ;;
+esac

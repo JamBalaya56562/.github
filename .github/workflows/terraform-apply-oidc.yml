@@ -1,0 +1,493 @@
+name: Terraform Apply (OIDC)
+
+# Local-only Apply for the existing dotgithub caller. The legacy reusable
+# remains available to other modules while their authentication is migrated.
+# Do not enable the caller until its main-only federation policy is registered.
+on:
+  workflow_call:
+    inputs:
+      require_no_changes:
+        description: Require an unchanged Plan for the initial OIDC proof.
+        type: boolean
+        default: true
+    secrets:
+      TF_STATE_PASSPHRASE:
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: terraform-state-dotgithub
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    name: OpenTofu Apply
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      contents: read
+      actions: write
+      issues: write
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra/dotgithub
+
+    steps:
+      - name: Validate Apply authentication
+        id: auth_guard
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            if (context.repo.owner !== 'aletheia-works' || context.repo.repo !== '.github' ||
+                context.ref !== 'refs/heads/main' || !['push', 'workflow_dispatch'].includes(context.eventName) ||
+                process.env.GITHUB_WORKFLOW_REF !== 'aletheia-works/.github/.github/workflows/dotgithub-terraform-apply.yml@refs/heads/main') {
+              throw new Error('OIDC Apply requires the trusted dotgithub main entrypoint');
+            }
+
+      - name: Checkout reviewed main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Mint scoped Variables token
+        id: oidc
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CLIENT_ID: ${{ vars.BOT_CLIENT_ID }}
+        with:
+          script: |
+            await require('./.github/scripts/opentofu-oidc-variables.cjs').mintVariablesToken({ core, env: process.env, fetch });
+
+      - name: Mint scoped provider token
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          owner: aletheia-works
+          repositories: .github
+          permission-administration: write
+          permission-actions: read
+          permission-issues: write
+          permission-contents: read
+
+      # An earlier apply may have mutated remote resources before its
+      # encrypted state could be published. Refuse stale-state operations
+      # until an owner has reconciled the recorded state and marker.
+      - name: Guard unresolved apply
+        id: pending_guard
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATE_RUN_ID_VARIABLE: LATEST_APPLY_RUN_ID_DOTGITHUB
+        with:
+          github-token: ${{ steps.oidc.outputs.token }}
+          script: |
+            const name = process.env.STATE_RUN_ID_VARIABLE + '_PENDING_APPLY';
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            try {
+              const { data } = await github.rest.actions.getRepoVariable({ ...repo, name });
+              core.setOutput('pending_run_id', /^[1-9][0-9]*$/.test(data.value) ? data.value : 'unknown');
+            } catch (e) {
+              if (e.status !== 404) throw e;
+              await github.rest.actions.listRepoVariables({ ...repo, per_page: 1 });
+              return;
+            }
+            throw new Error(`${name} indicates an unresolved apply. Before editing the marker or pointer, disable and drain the module apply and backup callers; follow the Interrupted apply section of the module README. Reconcile the state and clear the marker only after owner verification.`);
+
+      # A reusable caller must use a fresh run for apply after seed. Do
+      # not proceed with stale state or replace an artifact from an earlier
+      # job/attempt under the same run ID.
+      - name: Require a new state artifact
+        id: artifact_guard
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATE_ARTIFACT_NAME: terraform-state-dotgithub
+        with:
+          script: |
+            const { data } = await github.rest.actions.listWorkflowRunArtifacts({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+              name: process.env.STATE_ARTIFACT_NAME,
+            });
+            if (data.total_count !== 0) {
+              core.setOutput('artifact_exists', 'true');
+              throw new Error('This run already has a state artifact. Start a fresh apply run; if a prior attempt did not record its state, verify its pointer before retrying.');
+            }
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: latest
+          tofu_wrapper: false
+
+      # Read the pointer only after the shared concurrency group is held.
+      # A queued vars context may describe an older apply.
+      - name: Resolve recorded state
+        id: source
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATE_RUN_ID_VARIABLE: LATEST_APPLY_RUN_ID_DOTGITHUB
+        with:
+          github-token: ${{ steps.oidc.outputs.token }}
+          script: |
+            const name = process.env.STATE_RUN_ID_VARIABLE;
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            let runId = '';
+            try {
+              const { data } = await github.rest.actions.getRepoVariable({ ...repo, name });
+              runId = data.value;
+              if (typeof runId !== 'string' || !/^[1-9][0-9]*$/.test(runId)) {
+                throw new Error(`${name} has an invalid recorded run ID. Correct the variable, or disable and drain the module apply and backup callers before the explicitly confirmed seed recovery procedure in the module README.`);
+              }
+            } catch (e) {
+              if (e.status !== 404) throw e;
+              await github.rest.actions.listRepoVariables({ ...repo, per_page: 1 });
+              throw new Error('State pointer is not a readable repository variable. Refusing to use empty state.');
+            }
+            if (runId === String(context.runId)) {
+              throw new Error('This run already recorded state. Start a fresh workflow run.');
+            }
+            core.setOutput('run_id', runId);
+
+      - name: Download state artifact
+        id: state
+        if: steps.source.outputs.run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: terraform-state-dotgithub
+          path: infra/dotgithub/
+          run-id: ${{ steps.source.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Require the recorded state
+        id: require_state
+        if: steps.state.outcome != 'success' && steps.source.outputs.run_id != ''
+        env:
+          VARIABLE: LATEST_APPLY_RUN_ID_DOTGITHUB
+          RUN_ID: ${{ steps.source.outputs.run_id }}
+          ARTIFACT: terraform-state-dotgithub
+          MODULE_DIR: infra/dotgithub
+        run: |
+          echo "::error::${VARIABLE} points at run ${RUN_ID}, but its ${ARTIFACT} artifact could not be downloaded. Refusing to continue with an empty state. Retry if transient. If confirmed lost, disable and drain the module apply and backup callers before recovery imports; follow the module README, then rebuild ${MODULE_DIR} in a new Seed Terraform State run with start_from_empty_state=true and expected_recovery_source equal to the current repository variable; disable both after the first import. Import every remaining resource in a fresh run."
+          exit 1
+
+      - name: Prepare saved Plan
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}
+          REQUIRE_NO_CHANGES: ${{ inputs.require_no_changes }}
+        run: bash ../../.github/scripts/opentofu-oidc-apply.sh prepare
+
+      # Record that a mutation is about to start. This marker survives a
+      # failed or cancelled upload/recording step, so the next run cannot
+      # silently operate on the last good (but potentially stale) state.
+      - name: Mark apply pending
+        id: mark_pending
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATE_RUN_ID_VARIABLE: LATEST_APPLY_RUN_ID_DOTGITHUB
+          SOURCE_RUN_ID: ${{ steps.source.outputs.run_id }}
+        with:
+          github-token: ${{ steps.oidc.outputs.token }}
+          script: |
+            const source = process.env.SOURCE_RUN_ID;
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            const name = process.env.STATE_RUN_ID_VARIABLE;
+            const { data } = await github.rest.actions.getRepoVariable({ ...repo, name });
+            if (!/^[1-9][0-9]*$/.test(source ?? '') || data.value !== source) {
+              throw new Error('Recorded state changed since Plan; refusing to start Apply.');
+            }
+            await github.rest.actions.createRepoVariable({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              name: process.env.STATE_RUN_ID_VARIABLE + '_PENDING_APPLY',
+              value: String(context.runId),
+            });
+
+      - name: Tofu Apply
+        id: apply
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}
+        run: bash ../../.github/scripts/opentofu-oidc-apply.sh apply
+
+      # Preserve partial state from an attempted apply, but never publish
+      # an unencrypted legacy input or a state from a skipped apply.
+      - name: Require encrypted state before upload
+        id: encrypted_state
+        if: always() && (steps.apply.outcome == 'success' || steps.apply.outcome == 'failure' || steps.apply.outcome == 'cancelled') && hashFiles('infra/dotgithub/terraform.tfstate') != ''
+        run: |
+          set -euo pipefail
+          if ! jq -es '
+            length == 1 and (.[0] |
+              type == "object" and
+              (.encryption_version | type == "string" and length > 0) and
+              (.encrypted_data | type == "string" and length > 0) and
+              (.meta | type == "object") and
+              ((has("version") or has("resources") or has("outputs")) | not)
+            )
+          ' terraform.tfstate >/dev/null 2>&1; then
+            echo "::error::Expected an encrypted OpenTofu state file. Refusing to upload state."
+            exit 1
+          fi
+
+      - name: Upload state artifact
+        id: upload
+        if: always() && steps.encrypted_state.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: terraform-state-dotgithub
+          path: infra/dotgithub/terraform.tfstate
+          retention-days: 90
+          overwrite: false
+          if-no-files-found: error
+
+      # Publish the pointer only for a successful apply. A failed or cancelled
+      # apply can have an in-flight mutation absent from its saved state.
+      # Keep any encrypted partial artifact and the pending marker for owner
+      # reconciliation, without replacing the previously recorded pointer.
+      - name: Update latest apply run ID
+        id: publish_pointer
+        if: always() && steps.apply.outcome == 'success' && steps.upload.outcome == 'success'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATE_RUN_ID_VARIABLE: LATEST_APPLY_RUN_ID_DOTGITHUB
+          SOURCE_RUN_ID: ${{ steps.source.outputs.run_id }}
+        with:
+          github-token: ${{ steps.oidc.outputs.token }}
+          script: |
+            const name = process.env.STATE_RUN_ID_VARIABLE;
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            const expected = process.env.SOURCE_RUN_ID;
+            const { data: pending } = await github.rest.actions.getRepoVariable({
+              ...repo,
+              name: name + '_PENDING_APPLY',
+            });
+            if (pending.value !== String(context.runId)) {
+              throw new Error('Pending apply marker changed; refusing to advance the state pointer.');
+            }
+            let current = '';
+            try {
+              const { data } = await github.rest.actions.getRepoVariable({ ...repo, name });
+              current = data.value;
+            } catch (e) {
+              if (e.status !== 404 || expected) throw e;
+            }
+            if (current !== expected) {
+              throw new Error('Recorded state changed during apply; the uploaded artifact is retained, but the newer pointer is left intact. Reconcile state before another apply.');
+            }
+            const variable = { ...repo, name, value: String(context.runId) };
+            if (expected) {
+              await github.rest.actions.updateRepoVariable(variable);
+            } else {
+              await github.rest.actions.createRepoVariable(variable);
+            }
+
+      - name: Clear reconciled apply marker
+        id: clear_pending
+        if: always() && steps.auth_guard.outcome == 'success' && steps.apply.outcome == 'success' && steps.publish_pointer.outcome == 'success'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          STATE_RUN_ID_VARIABLE: LATEST_APPLY_RUN_ID_DOTGITHUB
+        with:
+          github-token: ${{ steps.oidc.outputs.token }}
+          retries: 3
+          script: |
+            const name = process.env.STATE_RUN_ID_VARIABLE;
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            const runId = String(context.runId);
+            const { data: pointer } = await github.rest.actions.getRepoVariable({ ...repo, name });
+            const variable = { ...repo, name: name + '_PENDING_APPLY' };
+            if (pointer.value !== runId) {
+              throw new Error('Recorded state changed. Refusing to clear the marker.');
+            }
+            const { data: pending } = await github.rest.actions.getRepoVariable(variable);
+            if (pending.value !== runId) {
+              throw new Error('Pending marker changed. Refusing to clear the marker.');
+            }
+            try {
+              await github.rest.actions.deleteRepoVariable(variable);
+            } catch (e) {
+              // A retried delete can return 404 after the first succeeded.
+              // Confirm readable absence before treating that as success.
+              if (e.status !== 404) throw e;
+              await github.rest.actions.listRepoVariables({ ...repo, per_page: 1 });
+              try {
+                await github.rest.actions.getRepoVariable(variable);
+              } catch (verify) {
+                if (verify.status === 404) return;
+                throw verify;
+              }
+              throw new Error('Pending marker still exists after deletion.');
+            }
+
+      # Failure notifier with find-or-create semantics: a subsequent
+      # failure comments on the existing open issue rather than filing a
+      # new one per run. The hidden HTML marker distinguishes auto-filed
+      # issues from human-filed ones that happen to share the label.
+      - name: Notify on failure
+        if: >-
+          always() && steps.auth_guard.outcome == 'success' && (steps.apply.outcome == 'failure' ||
+          steps.apply.outcome == 'cancelled' ||
+          steps.require_state.outcome == 'failure' ||
+          (contains(fromJSON('["success", "failure", "cancelled"]'), steps.mark_pending.outcome) && steps.clear_pending.outcome != 'success') ||
+          (failure() && steps.artifact_guard.outputs.artifact_exists != 'true'))
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          WORKING_DIRECTORY: infra/dotgithub
+          FAILURE_ISSUE_LABELS: '["type: bug","priority: p0","scope: infra","status: apply-failure"]'
+          FAILURE_ISSUE_TYPE: Bug
+          PENDING_VARIABLE: LATEST_APPLY_RUN_ID_DOTGITHUB
+          PENDING_RUN_ID: ${{ steps.pending_guard.outputs.pending_run_id }}
+          MARK_PENDING: ${{ steps.mark_pending.outcome }}
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
+          CLEAR_PENDING: ${{ steps.clear_pending.outcome }}
+        with:
+          script: |
+            const workingDir = process.env.WORKING_DIRECTORY;
+            const marker = `<!-- terraform-apply-failure:${workingDir} -->`;
+            const sha = context.sha;
+            const blocked = !!process.env.PENDING_RUN_ID;
+            const unresolved = blocked || (['success', 'failure', 'cancelled'].includes(process.env.MARK_PENDING) && process.env.CLEAR_PENDING !== 'success');
+            const pendingRun = blocked ? process.env.PENDING_RUN_ID : String(context.runId);
+            const summary = blocked ? 'Apply blocked before mutation by an earlier unresolved apply.' :
+              process.env.APPLY_OUTCOME === 'success' ? 'Apply completed, but state publication or marker clearing did not finish.' :
+              process.env.APPLY_OUTCOME === 'skipped' ? 'Apply did not start.' : 'Apply failed or was interrupted.';
+            const markerUnconfirmed = !blocked && ['failure', 'cancelled'].includes(process.env.MARK_PENDING);
+            const clearanceUnconfirmed = !blocked && ['failure', 'cancelled'].includes(process.env.CLEAR_PENDING);
+            const recovery = !unresolved ? [] : markerUnconfirmed ? [
+              '',
+              `The attempt to create repository variable \`${process.env.PENDING_VARIABLE}_PENDING_APPLY\` did not complete; apply did not start. Inspect run ${pendingRun}, including token permissions or API errors, and verify whether the marker exists. If it exists, reconcile it as described in the Interrupted apply section of the module README. Never clear an unverified marker.`,
+            ] : clearanceUnconfirmed ? [
+              '',
+              `The marker clearance attempt did not complete. Inspect run ${pendingRun} and verify the recorded pointer and whether repository variable \`${process.env.PENDING_VARIABLE}_PENDING_APPLY\` still exists and which run it names. Reconcile only the run named in the marker as described in the Interrupted apply section of the module README; if absent, verify the published artifact and pointer before retrying. Never recreate or clear an unverified marker.`,
+            ] : ['', `An owner must inspect run ${pendingRun} and reconcile state before clearing repository variable \`${process.env.PENDING_VARIABLE}_PENDING_APPLY\`. Follow the Interrupted apply section in the module README.`];
+            const runUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const labels = JSON.parse(process.env.FAILURE_ISSUE_LABELS || '[]');
+            const issueType = process.env.FAILURE_ISSUE_TYPE || '';
+
+            // Pull open issues that look like they could be this module's
+            // failure issue. Filtering by label narrows the list; the
+            // marker test then ensures we only touch the auto-filed one.
+            const labelFilter = labels.find(l => l.startsWith('status:')) || labels[0] || '';
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: labelFilter,
+              per_page: 100,
+            });
+            const existing = issues.find(i => i.body && i.body.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.number,
+                body: [
+                  summary,
+                  ...recovery,
+                  '',
+                  `- **Commit**: ${sha}`,
+                  `- **Run**: ${runUrl}`,
+                ].join('\n'),
+              });
+            } else {
+              const body = [
+                marker,
+                '',
+                `Terraform apply workflow for \`${workingDir}\`: ${summary}`,
+                ...recovery,
+                '',
+                `- **Commit**: ${sha}`,
+                `- **Workflow**: ${context.workflow}`,
+                `- **Run**: ${runUrl}`,
+                '',
+                'This issue is auto-filed and will be auto-closed when a subsequent apply succeeds.',
+                'Please investigate and fix the state as soon as possible.',
+              ].join('\n');
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: `🚨 Terraform Apply failing on main (${workingDir})`,
+                body,
+                labels,
+                ...(issueType ? { type: issueType } : {}),
+              });
+            }
+
+      # Auto-close paired to "Notify on failure": when apply succeeds,
+      # close any open auto-filed failure issue for this module.
+      - name: Auto-close resolved failure issue
+        if: always() && steps.auth_guard.outcome == 'success' && steps.apply.outcome == 'success' && steps.publish_pointer.outcome == 'success' && steps.clear_pending.outcome == 'success'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          WORKING_DIRECTORY: infra/dotgithub
+          FAILURE_ISSUE_LABELS: '["type: bug","priority: p0","scope: infra","status: apply-failure"]'
+        with:
+          script: |
+            const workingDir = process.env.WORKING_DIRECTORY;
+            const marker = `<!-- terraform-apply-failure:${workingDir} -->`;
+            const shortSha = context.sha.slice(0, 7);
+            const runUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const labels = JSON.parse(process.env.FAILURE_ISSUE_LABELS || '[]');
+            const labelFilter = labels.find(l => l.startsWith('status:')) || labels[0] || '';
+
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: labelFilter,
+              per_page: 100,
+            });
+
+            for (const issue of issues) {
+              if (!issue.body || !issue.body.includes(marker)) continue;
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                body: `Resolved by a successful apply on commit \`${shortSha}\` — ${runUrl}. Closing automatically.`,
+              });
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                state: 'closed',
+                state_reason: 'completed',
+              });
+            }
+
+      - name: Remove private saved Plan
+        if: always()
+        env:
+          TEMP_DIR: ${{ runner.temp }}
+        run: rm -rf -- "$TEMP_DIR/dotgithub-oidc-apply"
+
+      - name: Revoke scoped Variables token
+        # A completed state publication must still trigger its backup if token cleanup is unconfirmed.
+        continue-on-error: ${{ steps.apply.outcome == 'success' && steps.publish_pointer.outcome == 'success' && steps.clear_pending.outcome == 'success' }}
+        if: always() && steps.oidc.outputs.token != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          VARIABLES_TOKEN: ${{ steps.oidc.outputs.token }}
+        with:
+          script: |
+            const { revokeVariablesToken } = require('./.github/scripts/opentofu-oidc-variables.cjs');
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              try {
+                await revokeVariablesToken({ core, token: process.env.VARIABLES_TOKEN, fetch });
+                return;
+              } catch {
+                if (attempt < 3) {
+                  await new Promise(resolve => setTimeout(resolve, attempt * 1000));
+                }
+              }
+            }
+            core.warning('Variables token revocation could not be confirmed; the short-lived token expires automatically. Inspect this cleanup step.');
+            throw new Error('Variables token revocation unconfirmed');

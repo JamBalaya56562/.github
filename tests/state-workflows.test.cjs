@@ -508,3 +508,91 @@ test('OIDC and legacy backup retain identical state guards and artifact handling
     assert.equal(stepBlock(oidcBackup, step), stepBlock(backup, step), step);
   }
 });
+
+const oidcApply = workflow('terraform-apply-oidc');
+
+test('OIDC Apply authenticates only from its exact trusted main caller', async () => {
+  const step = 'Validate Apply authentication';
+  const trusted = {
+    repo: { owner: 'aletheia-works', repo: '.github' },
+    ref: 'refs/heads/main',
+    eventName: 'push',
+  };
+  const env = { GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/dotgithub-terraform-apply.yml@refs/heads/main' };
+  const check = (ctx, e = env) => stepScript(oidcApply, step)({}, ctx, {}, { env: e });
+  await check(trusted);
+  await check({ ...trusted, eventName: 'workflow_dispatch' });
+  for (const ctx of [
+    { ...trusted, repo: { owner: 'fork', repo: '.github' } },
+    { ...trusted, repo: { owner: 'aletheia-works', repo: 'other' } },
+    { ...trusted, ref: 'refs/heads/feature' },
+    { ...trusted, eventName: 'pull_request_target' },
+    { ...trusted, eventName: 'workflow_run' },
+  ]) await assert.rejects(() => check(ctx), /trusted dotgithub main entrypoint/);
+  await assert.rejects(() => check(trusted, { GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/org-terraform-apply.yml@refs/heads/main' }), /trusted dotgithub main entrypoint/);
+  assert.ok(oidcApply.indexOf('      - name: ' + step) < oidcApply.indexOf('      - name: Mint scoped Variables token'));
+});
+
+test('OIDC Apply keeps the state writer contract and separate scoped tokens', () => {
+  assert.match(oidcApply, /group: terraform-state-dotgithub\n  cancel-in-progress: false/);
+  assert.match(oidcApply, /environment: production/);
+  assert.match(oidcApply, /permissions:\n      contents: read\n      actions: write\n      issues: write\n      id-token: write/);
+  assert.match(oidcApply, /workflow_call:/);
+  assert.doesNotMatch(oidcApply, /\n  (push|workflow_dispatch|pull_request_target):|TF_TOKEN_GITHUB|private-key:/);
+  assert.match(oidcApply, /require_no_changes:[\s\S]*?default: true/);
+  const order = ['Guard unresolved apply', 'Require a new state artifact', 'Resolve recorded state', 'Download state artifact', 'Require the recorded state', 'Prepare saved Plan', 'Mark apply pending', 'Tofu Apply', 'Require encrypted state before upload', 'Upload state artifact', 'Update latest apply run ID', 'Clear reconciled apply marker', 'Revoke scoped Variables token'];
+  for (let i = 1; i < order.length; i++) {
+    assert.ok(oidcApply.indexOf('      - name: ' + order[i-1]) < oidcApply.indexOf('      - name: ' + order[i]), order[i]);
+  }
+  for (const step of ['Guard unresolved apply', 'Require a new state artifact', 'Update latest apply run ID', 'Clear reconciled apply marker', 'Notify on failure', 'Auto-close resolved failure issue']) {
+    assert.equal(stepScript(oidcApply, step).toString(), stepScript(apply, step).toString(), step);
+  }
+  for (const step of ['Guard unresolved apply', 'Resolve recorded state', 'Mark apply pending', 'Update latest apply run ID', 'Clear reconciled apply marker']) {
+    assert.match(stepBlock(oidcApply, step), /github-token: \$\{\{ steps\.oidc\.outputs\.token \}\}/);
+  }
+  for (const step of ['Prepare saved Plan', 'Tofu Apply']) {
+    assert.match(stepBlock(oidcApply, step), /GH_TOKEN: \$\{\{ steps\.app\.outputs\.token \}\}/);
+    assert.match(stepBlock(oidcApply, step), /TF_STATE_PASSPHRASE: \$\{\{ secrets\.TF_STATE_PASSPHRASE \}\}/);
+  }
+  assert.equal((oidcApply.match(/secrets\.TF_STATE_PASSPHRASE/g) || []).length, 2);
+  assert.match(stepBlock(oidcApply, 'Upload state artifact'), /name: terraform-state-dotgithub\n          path: infra\/dotgithub\/terraform\.tfstate/);
+  assert.match(stepBlock(oidcApply, 'Upload state artifact'), /overwrite: false/);
+  assert.match(stepBlock(oidcApply, 'Revoke scoped Variables token'), /always\(\)/);
+});
+
+test('OIDC Apply refuses empty or changed recorded state before mutation', async () => {
+  const env = { STATE_RUN_ID_VARIABLE: 'LATEST_APPLY_RUN_ID_DOTGITHUB' };
+  await assert.rejects(() => run(oidcApply, 'Resolve recorded state', env, { getRepoVariable: failApi(404), listRepoVariables: ok }), /Refusing to use empty state/);
+  await assert.rejects(() => run(oidcApply, 'Resolve recorded state', env, { getRepoVariable: get('222') }), /already recorded/);
+  assert.deepEqual(await run(oidcApply, 'Resolve recorded state', env, { getRepoVariable: get('111') }), { run_id: '111' });
+  let calls = [];
+  const actions = { getRepoVariable: get('112'), createRepoVariable: async v => calls.push(v) };
+  await assert.rejects(() => run(oidcApply, 'Mark apply pending', { ...env, SOURCE_RUN_ID: '111' }, actions), /changed since Plan/);
+  assert.deepEqual(calls, []);
+  actions.getRepoVariable = get('111');
+  await run(oidcApply, 'Mark apply pending', { ...env, SOURCE_RUN_ID: '111' }, actions);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, 'LATEST_APPLY_RUN_ID_DOTGITHUB_PENDING_APPLY');
+  assert.equal(calls[0].value, '222');
+});
+
+test('OIDC Apply retries token revocation and preserves backup eligibility only after committed state', async () => {
+  const step = 'Revoke scoped Variables token';
+  assert.match(stepBlock(oidcApply, step), /continue-on-error: \$\{\{ steps\.apply\.outcome == 'success' && steps\.publish_pointer\.outcome == 'success' && steps\.clear_pending\.outcome == 'success' \}\}/);
+  let calls = 0;
+  const warnings = [];
+  const core = { warning: message => warnings.push(message) };
+  const env = { VARIABLES_TOKEN: 'synthetic-token' };
+  const invoke = fn => stepScript(oidcApply, step)({}, {}, core, { env }, () => ({ revokeVariablesToken: fn }));
+  await invoke(async ({ token }) => {
+    assert.equal(token, env.VARIABLES_TOKEN);
+    if (++calls === 1) throw new Error('synthetic transient');
+  });
+  assert.equal(calls, 2);
+  assert.deepEqual(warnings, []);
+  calls = 0;
+  await assert.rejects(() => invoke(async () => { calls++; throw new Error('synthetic persistent'); }), /revocation unconfirmed/);
+  assert.equal(calls, 3);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /expires automatically/);
+});

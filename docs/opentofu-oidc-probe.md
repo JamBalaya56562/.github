@@ -196,3 +196,40 @@ or plan files. The tokens are revoked on normal completion or failure.
 This verifies the real Plan against main, not write capability or an
 unreviewed pull request. The existing PAT workflows remain in place
 until the production Plan and Apply trust boundaries are migrated.
+
+## Preparing the dotgithub Apply migration
+
+The local-only `terraform-apply-oidc.yml` reusable is not yet called by
+either production caller. It accepts only the existing dotgithub Apply
+caller on main, with a push or manual dispatch. It shares the existing
+dotgithub state concurrency group and recovery freeze.
+
+The caller must have its own exact main federation policy and retain the
+`production` environment. The provider token has explicit repository-only
+permissions; the separate Variables write token manages the pending marker
+and state pointer. Neither token uses a PAT.
+
+The initial migration must use `require_no_changes: true`, the default.
+The workflow saves an encrypted Plan, verifies that its result is unchanged
+before creating the pending marker, and applies the exact saved Plan.
+If drift is detected, the initial verification stops before mutation.
+After successful owner-verified state publication and automatic backup,
+normal mode can use `require_no_changes: false` to apply reviewed changes.
+The initial switch itself requires separate owner coordination because a
+caller change on main triggers a production Apply.
+
+The workflow retains encrypted partial state and the pending marker when an
+Apply fails or is interrupted. It never advances the pointer until a
+successful Apply and encrypted artifact upload, and it checks ownership
+before clearing the marker. It refuses a missing or unreadable live pointer.
+Plan and raw diagnostics stay on the ephemeral runner and are deleted;
+only the encrypted state can be uploaded. The existing recovery docs and
+legacy workflows for all other modules remain unchanged.
+
+The provider scope is checked during Plan, before the pending marker is
+created. Token revocation is retried; if the Variables token cannot be
+confirmed revoked after successful state publication and marker clearance,
+the cleanup step reports an explicit warning and failure outcome without
+preventing the successful Apply from triggering its backup. The token has
+a short lifetime. Review such a warning rather than assuming revocation
+succeeded.
