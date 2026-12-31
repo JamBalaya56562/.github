@@ -6,22 +6,26 @@ on:
       - '.github/labeler.yml'
       - '.github/scripts/opentofu-oidc-probe.sh'
       - '.github/scripts/opentofu-oidc-variables.cjs'
+      - '.github/scripts/opentofu-oidc-live-plan.sh'
       - '.github/workflows/opentofu.yml'
       - '.github/workflows/test-opentofu-oidc-probe.yml'
       - 'infra/dotgithub/.terraform.lock.hcl'
       - 'tests/opentofu-oidc-probe.test.sh'
       - 'tests/opentofu-oidc-variables.test.cjs'
+      - 'tests/opentofu-oidc-live-plan.test.sh'
   push:
     branches: [main]
     paths:
       - '.github/labeler.yml'
       - '.github/scripts/opentofu-oidc-probe.sh'
       - '.github/scripts/opentofu-oidc-variables.cjs'
+      - '.github/scripts/opentofu-oidc-live-plan.sh'
       - '.github/workflows/opentofu.yml'
       - '.github/workflows/test-opentofu-oidc-probe.yml'
       - 'infra/dotgithub/.terraform.lock.hcl'
       - 'tests/opentofu-oidc-probe.test.sh'
       - 'tests/opentofu-oidc-variables.test.cjs'
+      - 'tests/opentofu-oidc-live-plan.test.sh'
   workflow_dispatch:
 
 concurrency:
@@ -41,3 +45,4 @@ jobs:
           persist-credentials: false
       - run: bash tests/opentofu-oidc-probe.test.sh
       - run: node --test tests/opentofu-oidc-variables.test.cjs
+      - run: bash tests/opentofu-oidc-live-plan.test.sh

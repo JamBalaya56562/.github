@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { test } = require('node:test');
-const { mint, probe, cleanup } = require('../.github/scripts/opentofu-oidc-variables.cjs');
+const { mint, probe, cleanup, mintVariablesToken, readPlanPointer } = require('../.github/scripts/opentofu-oidc-variables.cjs');
 
 const yaml = readFileSync(join(__dirname, '..', '.github/workflows/opentofu.yml'), 'utf8');
 assert.match(yaml, /name: Clean up probe and revoke token\s+if: always\(\) && steps\.variables-token\.outputs\.token != ''/);
@@ -29,8 +29,8 @@ function fixture(overrides = {}) {
     const response = (status, data) => ({ status, json: async () => data });
     if (url === install) return response(200, { id: 42, account: { login: 'aletheia-works' } });
     if (url === issue) {
-      assert.deepEqual(body, { repositories: ['.github'], permissions: { actions_variables: 'write' } });
-      return response(overrides.mintDenied ? 422 : 201, { token, permissions: overrides.permissions ?? { actions_variables: 'write', metadata: 'read' } });
+      assert.deepEqual(body, { repositories: ['.github'], permissions: { actions_variables: overrides.access ?? 'write' } });
+      return response(overrides.mintDenied ? 422 : 201, { token, permissions: overrides.permissions ?? { actions_variables: overrides.access ?? 'write', metadata: 'read' } });
     }
     if (url === repos) return response(200, { total_count: overrides.broadRepo ? 2 : 1, repositories: [{ full_name: 'aletheia-works/.github' }] });
     if (url === repo && method === 'POST') {
@@ -64,7 +64,7 @@ function fixture(overrides = {}) {
     info: v => logs.push(v),
   };
   const args = () => ({ core, context: { runId: 123 }, env: { CLIENT_ID: 'test-client', GITHUB_RUN_ATTEMPT: '2', PROBE_TOKEN: outputs.token, PROBE_NAME: outputs.name, PROBE_MARKER: outputs.marker, PROBE_SCOPED: outputs.scoped }, fetch });
-  return { events, masked, logs, outputs, value: () => value, mint: () => mint(args()), probe: () => probe(args()), cleanup: () => cleanup(args()) };
+  return { events, masked, logs, outputs, value: () => value, mint: () => mint(args()), mintRead: () => mintVariablesToken({ ...args(), access: "read" }), probe: () => probe(args()), cleanup: () => cleanup(args()) };
 }
 const deleted = f => f.events.some(([method, url]) => method === 'DELETE' && url === path);
 const revoked = f => f.events.some(([method, url]) => method === 'DELETE' && url === revoke);
@@ -132,4 +132,49 @@ test('revocation failure fails workflow', async () => {
   const f = fixture({ revokeFailure: true });
   await f.mint(); await f.probe();
   await assert.rejects(f.cleanup(), /HTTP 500/);
+});
+
+test('Plan Variables token is read-only and refuses a broader grant', async () => {
+  const good = fixture({ access: 'read' });
+  await good.mintRead();
+  await good.cleanup();
+  assert.ok(good.logs.some(log => log.includes('Variables read')));
+  assert.ok(revoked(good));
+  const broad = fixture({ access: 'read', permissions: { actions_variables: 'write' } });
+  await assert.rejects(broad.mintRead(), /Unexpected installation token permissions/);
+  await broad.cleanup();
+  assert.ok(revoked(broad));
+});
+
+test('Plan pointer is read-only, checks pending marker, and rejects stale or invalid state', async () => {
+  for (const [operation, variable, artifact, directory] of [
+    ['plan-github-org', 'LATEST_APPLY_RUN_ID', 'terraform-state', 'infra/github-org'],
+    ['plan-dotgithub', 'LATEST_APPLY_RUN_ID_DOTGITHUB', 'terraform-state-dotgithub', 'infra/dotgithub'],
+  ]) {
+    const calls = [], outputs = {};
+    const core = { setOutput: (k, v) => { outputs[k] = v; }, info() {} };
+    const check = (overrides = {}) => readPlanPointer({
+      core,
+      requireExpected: overrides.requireExpected ?? false,
+      env: { PLAN_OPERATION: operation, VARIABLES_TOKEN: token, EXPECTED_RUN_ID: overrides.expected ?? '' },
+      fetch: async (url, options) => {
+        assert.equal(options.method, 'GET');
+        calls.push(url);
+        if (url.endsWith('_PENDING_APPLY')) return { status: overrides.marker ?? 404, json: async () => ({ name: variable + '_PENDING_APPLY' }) };
+        if (url.endsWith('?per_page=1')) return { status: overrides.list ?? 200, json: async () => ({}) };
+        assert.equal(url, repo + '/' + variable);
+        return { status: overrides.status ?? 200, json: async () => ({ name: variable, value: overrides.value ?? '123' }) };
+      },
+    });
+    await check();
+    assert.deepEqual(outputs, { run_id: '123', artifact, directory });
+    await check({ expected: '123', requireExpected: true });
+    await assert.rejects(check({ requireExpected: true }), /Missing expected Plan state pointer/);
+    await assert.rejects(check({ marker: 200 }), /Unresolved apply/);
+    await assert.rejects(check({ list: 403 }), /HTTP 403/);
+    await assert.rejects(check({ status: 404 }), /HTTP 404/);
+    await assert.rejects(check({ value: 'not-a-run' }), /invalid recorded state/);
+    await assert.rejects(check({ expected: '999' }), /changed during plan/);
+  }
+  await assert.rejects(readPlanPointer({ core: {}, env: { PLAN_OPERATION: '__proto__', VARIABLES_TOKEN: token }, fetch: async () => { throw new Error('Unexpected request'); } }), /Unexpected Plan target/);
 });

@@ -10,13 +10,63 @@ mkdir -p "$tmp/bin"
 export PATH="$tmp/bin:$PATH"
 export GH_TOKEN=synthetic-probe-token GITHUB_TOKEN=synthetic-probe-token
 export FIXTURE_TRACE="$tmp/trace"
-grep -Fq 'permission-organization-custom-org-roles: read' .github/workflows/opentofu.yml
+# Inspect the specific job and mint step, rather than matching permissions
+# present in unrelated jobs. The isolated read probe never gets state secrets.
+verify_read_probe() {
+  local json
+  json="$(yq -o=json '.' "$1")" || return 2
+  jq -e '
+    . as $workflow |
+    [$workflow.jobs["plan-probe"].steps[] | select(.name == "Plan reviewed main against recorded state")] as $plan |
+    .jobs.probe as $probe |
+    [$probe.steps[] | select(.id == "app")] as $mint |
+    ($mint | length) == 1 and
+    ($mint[0].uses | startswith("actions/create-github-app-token@")) and
+    $mint[0].with == {
+      "client-id": "${{ vars.BOT_CLIENT_ID }}",
+      "owner": "aletheia-works",
+      "repositories": ".github",
+      "permission-organization-administration": "write",
+      "permission-members": "read",
+      "permission-organization-custom-org-roles": "read",
+      "permission-administration": "write",
+      "permission-actions": "read"
+    } and
+    ($plan | length) == 1 and
+    $plan[0].run == "bash .github/scripts/opentofu-oidc-live-plan.sh" and
+    $plan[0].env.TF_STATE_PASSPHRASE == "${{ secrets.TF_STATE_PASSPHRASE }}" and
+    ($workflow | del(.jobs["plan-probe"].steps[] | select(.name == "Plan reviewed main against recorded state") | .env.TF_STATE_PASSPHRASE) | tostring | contains("TF_STATE_PASSPHRASE") | not)
+  ' <<< "$json" >/dev/null
+}
+verify_read_probe .github/workflows/opentofu.yml
+# A different job must not be able to satisfy the isolated probe's contract.
+yq 'del(.jobs.probe.steps[] | select(.id == "app") | .with."permission-actions")' \
+  .github/workflows/opentofu.yml > "$tmp/missing-probe-permission.yml"
+if verify_read_probe "$tmp/missing-probe-permission.yml"; then
+  echo 'FAIL: accepted missing read-probe permission'
+  exit 1
+fi
+# The sole permitted passphrase reference is the exact Plan step.
+# Test leaks through inherited env, other jobs, and other steps.
 # shellcheck disable=SC2016 # GitHub expression is literal.
-grep -Fq 'client-id: ${{ vars.BOT_CLIENT_ID }}' .github/workflows/opentofu.yml
-grep -Fq 'permission-organization-administration: write' .github/workflows/opentofu.yml
-grep -Fq 'permission-administration: write' .github/workflows/opentofu.yml
-grep -Fq 'permission-actions: read' .github/workflows/opentofu.yml
-if grep -Eq 'private-key:|TF_TOKEN_GITHUB|TF_STATE_PASSPHRASE|tofu apply' .github/workflows/opentofu.yml; then exit 1; fi
+for mutation in \
+  '.env.TF_STATE_PASSPHRASE = "synthetic"' \
+  '.jobs["variables-probe"].env.TF_STATE_PASSPHRASE = "synthetic"' \
+  '.jobs["plan-probe"].env.TF_STATE_PASSPHRASE = "synthetic"' \
+  '.jobs["plan-probe"].steps[0].env.ALIAS = "${{ secrets.TF_STATE_PASSPHRASE }}"' \
+  'del(.jobs["plan-probe"].steps[] | select(.name == "Plan reviewed main against recorded state") | .env.TF_STATE_PASSPHRASE)'; do
+  yq -o=json '.' .github/workflows/opentofu.yml | jq "$mutation" > "$tmp/invalid-passphrase.yml"
+  actual=0
+  verify_read_probe "$tmp/invalid-passphrase.yml" || actual=$?
+  if [ "$actual" -ne 1 ]; then
+    echo 'FAIL: expected passphrase placement to be rejected'
+    exit 1
+  fi
+done
+echo 'PASS: single-step passphrase placement and negative fixtures'
+
+if grep -Eq 'private-key:|TF_TOKEN_GITHUB|tofu apply' .github/workflows/opentofu.yml; then exit 1; fi
+
 
 # Parse YAML with Mike Farah yq v4; compare literal strings using jq.
 # Optional iteration accommodates other valid labeler rule types.
