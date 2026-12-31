@@ -4,11 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Isolated verification to run
+        description: OpenTofu operation to run
         type: choice
         options:
           - read-probe
           - variables-probe
+          - backup-github-org
+          - backup-dotgithub
         default: read-probe
 
 permissions: {}
@@ -94,3 +96,21 @@ jobs:
         with:
           script: |
             await require('./.github/scripts/opentofu-oidc-variables.cjs').cleanup({ core, context, env: process.env, fetch });
+
+  backup:
+    if: |
+      github.repository == 'aletheia-works/.github' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      contains(fromJSON('["backup-github-org", "backup-dotgithub"]'), inputs.operation)
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
+    uses: ./.github/workflows/terraform-state-backup.yml
+    with:
+      use_oidc: true
+      state_artifact_name: ${{ inputs.operation == 'backup-github-org' && 'terraform-state' || 'terraform-state-dotgithub' }}
+      state_run_id_variable: ${{ inputs.operation == 'backup-github-org' && 'LATEST_APPLY_RUN_ID' || 'LATEST_APPLY_RUN_ID_DOTGITHUB' }}
+      module_label: ${{ inputs.operation == 'backup-github-org' && 'github-org' || 'dotgithub' }}
+      working_directory: ${{ inputs.operation == 'backup-github-org' && 'infra/github-org' || 'infra/dotgithub' }}

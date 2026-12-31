@@ -1,6 +1,6 @@
 # OpenTofu GitHub App OIDC probe
 
-This is a **read-only experiment**, not a migration of existing state or
+The initial **read-only experiment** is not a migration of existing state or
 credentials. It never runs apply, writes an organization resource,
 downloads a production artifact, or publishes plan contents.
 
@@ -41,7 +41,7 @@ workflow `.github/workflows/opentofu.yml`, branch `main`, event
 `workflow_dispatch`. Use the existing non-secret `BOT_CLIENT_ID`
 organization variable. This entrypoint is intended to be retained for the
 future trusted infrastructure operations, not an additional experimental
-policy. The only operation currently available is the isolated probe.
+policy. The default operation remains the isolated read probe.
 
 Before dispatch, configure the `opentofu-oidc-probe` environment with
 main-only deployment branches and an owner reviewer. Do not dispatch until
@@ -121,3 +121,30 @@ even if cleanup fails. Force-cancellation or runner loss can prevent
 cleanup; inspect only the named disposable variable and compare its value with
 the non-secret ownership marker logged before creation before any manual
 removal. The token expires automatically.
+
+## Manual state backup pilot
+
+After the isolated Variables probe succeeds, the same trusted entrypoint
+can dispatch either `backup-github-org` or `backup-dotgithub`. These
+are real state backup operations, not read-only experiments. Run only
+after reviewing the selected module and its current recorded state.
+
+The reusable backup uses the same module concurrency, encrypted
+artifact validation, 90-day renewal and pointer re-check as the existing
+PAT-based callers. It uses the repository's automatic token to copy the
+encrypted artifact and a short-lived App token restricted to
+`.github` Variables write to read and advance the pointer. It does not
+decrypt state or run OpenTofu, and it leaves any pending apply marker
+unchanged. The App token is revoked at the end of the job.
+
+The OIDC path rejects any other entrypoint, event, branch or module
+target. It does not accept the legacy PAT as a fallback. The scheduled
+and post-apply backup callers are unchanged until the manual pilot
+is verified. Older callers must still pass their PAT and grant
+Contents read and Actions write; they do not need OIDC permission.
+
+Before dispatching, check that the current artifact exists and avoid
+manual pointer edits while any apply or backup is queued or running.
+Verify the newly uploaded encrypted artifact and the pointer after
+the run. Do not delete the previous artifact or the existing PAT
+during this pilot.

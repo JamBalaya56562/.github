@@ -397,3 +397,60 @@ test('plan comment identifies the actual PR head, not pull_request_target base S
   assert.ok(posted.body.includes('Planned head: ' + head));
   assert.ok(!posted.body.includes(base.slice(0, 7)));
 });
+
+test('backup OIDC authentication is limited to the trusted manual entrypoint and exact state slots', async () => {
+  const step = stepScript(backup, 'Validate backup authentication');
+  const trusted = {
+    repo: { owner: 'aletheia-works', repo: '.github' },
+    eventName: 'workflow_dispatch', ref: 'refs/heads/main',
+  };
+  const common = {
+    USE_OIDC: 'true', HAS_LEGACY_TOKEN: 'false',
+    GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/opentofu.yml@refs/heads/main',
+  };
+  const org = {
+    MODULE_DIR: 'infra/github-org',
+    STATE_ARTIFACT_NAME: 'terraform-state',
+    STATE_RUN_ID_VARIABLE: 'LATEST_APPLY_RUN_ID',
+  };
+  const dotgithub = {
+    MODULE_DIR: 'infra/dotgithub',
+    STATE_ARTIFACT_NAME: 'terraform-state-dotgithub',
+    STATE_RUN_ID_VARIABLE: 'LATEST_APPLY_RUN_ID_DOTGITHUB',
+  };
+  const check = (env, ctx = trusted) => step({}, ctx, {}, { env: { ...common, ...org, ...env } });
+  await check({});
+  await check(dotgithub);
+  await assert.rejects(() => check({ HAS_LEGACY_TOKEN: 'true' }), /must not use a PAT fallback/);
+  await assert.rejects(() => check({ STATE_RUN_ID_VARIABLE: dotgithub.STATE_RUN_ID_VARIABLE }), /Unexpected OIDC state target/);
+  await assert.rejects(() => check({ STATE_ARTIFACT_NAME: dotgithub.STATE_ARTIFACT_NAME }), /Unexpected OIDC state target/);
+  await assert.rejects(() => check({ MODULE_DIR: 'constructor' }), /Unexpected OIDC state target/);
+  await assert.rejects(() => check({}, { ...trusted, eventName: 'pull_request_target' }), /trusted main-only/);
+  await assert.rejects(() => check({}, { ...trusted, eventName: 'workflow_run' }), /trusted main-only/);
+  await assert.rejects(() => check({}, { ...trusted, ref: 'refs/heads/feature' }), /trusted main-only/);
+  await assert.rejects(() => check({}, { ...trusted, repo: { owner: 'fork', repo: '.github' } }), /trusted main-only/);
+  await assert.rejects(() => check({ GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/other.yml@refs/heads/main' }), /trusted main-only/);
+  await check({ USE_OIDC: 'false', HAS_LEGACY_TOKEN: 'true' }, context);
+  await assert.rejects(() => check({ USE_OIDC: 'false' }, context), /Missing backup PAT/);
+});
+
+test('backup pilot uses the existing concurrency and artifact checks, never passes a PAT, and always revokes the scoped token', () => {
+  const entry = workflow('opentofu');
+  const job = entry.split('\n  backup:\n')[1];
+  assert.ok(job);
+  assert.match(job, /github\.event_name == 'workflow_dispatch'/);
+  assert.match(job, /github\.ref == 'refs\/heads\/main'/);
+  assert.match(job, /id-token: write/);
+  assert.match(job, /actions: write/);
+  assert.match(job, /use_oidc: true/);
+  assert.doesNotMatch(job, /secrets:|TF_TOKEN_GITHUB/);
+  assert.match(backup, /group: \$\{\{ inputs\.state_artifact_name \}\}/);
+  assert.match(backup, /if: always\(\) && inputs\.use_oidc && steps\.oidc\.outputs\.token != ''/);
+  assert.match(backup, /mintVariablesToken/);
+  assert.match(backup, /revokeVariablesToken/);
+  for (const name of ['org-terraform-state-backup', 'dotgithub-terraform-state-backup']) {
+    const legacy = workflow(name);
+    assert.match(legacy, /contents: read\s+actions: write/);
+    assert.doesNotMatch(legacy, /id-token: write|use_oidc: true/);
+  }
+});
