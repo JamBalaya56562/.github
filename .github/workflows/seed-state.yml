@@ -7,7 +7,7 @@ name: Seed Terraform State (import mode)
 # Why this exists:
 # - GitHub resources may already exist but be absent from recorded
 #   state, e.g. after an interrupted create or a manual creation.
-# - terraform-apply.yml retains any encrypted partial artifact from a
+# - The Apply workflows retain any encrypted partial artifact from a
 #   failing run separately, and its pending marker blocks apply, plan
 #   and seed until the owner has reconciled the recorded state. See the
 #   module README before dispatching recovery imports.

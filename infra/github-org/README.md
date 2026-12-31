@@ -31,14 +31,16 @@ catches up.
 
 ## CI workflows
 
-Shared plan/apply logic lives in `.github/workflows/terraform-plan.yml` and
-`.github/workflows/terraform-apply-oidc.yml` as **reusable workflows** (`on:
-workflow_call`). Each consumer repo calls them through a thin wrapper.
+Shared Plan and legacy Apply logic lives in `.github/workflows/terraform-plan.yml`
+and `.github/workflows/terraform-apply.yml`. Each consumer repo calls these
+reusable workflows through a thin wrapper. Only this repository's two
+local Apply callers use `terraform-apply-oidc.yml`.
 
 | File | Purpose |
 |---|---|
 | `.github/workflows/terraform-plan.yml` | Reusable — `tofu plan` + PR comment |
-| `.github/workflows/terraform-apply-oidc.yml` | Reusable OIDC `tofu apply` + auto-filed failure issue |
+| `.github/workflows/terraform-apply.yml` | Reusable PAT-based Apply for consumer repositories |
+| `.github/workflows/terraform-apply-oidc.yml` | Local-only reusable OIDC Apply + auto-filed failure issue |
 | `.github/workflows/terraform-autofix.yml` | Reusable — `tofu fmt -recursive` and pushes fixes back to the PR branch, for a PR from the calling repo or by someone with write access to it |
 | `.github/workflows/org-terraform-plan.yml` | Thin caller for this repo's `infra/github-org/` |
 | `.github/workflows/org-terraform-apply.yml` | Thin caller for this repo's `infra/github-org/` |
@@ -64,7 +66,8 @@ orchestrates the `tofu` binary — and sharing the workflow logic removes
   (`terraform-state`), and each PR's plan runs in its own
   `terraform-state-plan-<PR number>` group.
 - **Secrets** are passed by name: this OIDC Apply uses only
-  `TF_STATE_PASSPHRASE`. The existing Plan and seed workflows still use
+  `TF_STATE_PASSPHRASE`. Consumer repositories still use both secrets for
+  Apply. The existing Plan and seed workflows still use
   `TF_TOKEN_GITHUB` and `TF_STATE_PASSPHRASE`, and autofix uses only
   `TF_TOKEN_GITHUB`. Legacy callers using
   `secrets: inherit` remain compatible. A same-named secret in the
@@ -106,7 +109,11 @@ The organization provider uses a short-lived GitHub App token scoped to
 five repositories and explicit organization Administration write, Members
 write, custom organization roles read, repository Administration write,
 and Actions read permissions. A separate Variables token is confined to
-`.github`. Organization permissions themselves remain organization-wide.
+`.github`. Organization permissions themselves remain organization-wide. The saved
+Plan is checked to ensure each configured maintainer repository and
+each affected team repository is within the verified token scope before
+creating the pending marker. Update the fixed token scope in sync with
+repository configuration.
 The workflow uses the recorded encrypted state, applies only the exact
 saved encrypted Plan, and preserves the existing pending marker and
 backup concurrency group. Apply reruns never mutate state: inspect the
@@ -174,7 +181,8 @@ the `LATEST_APPLY_RUN_ID` repo variable can never be updated by two runs
 at once. Plan only reads the state and runs in its own per-PR group, so
 a queued plan can never cancel an apply waiting in that group.
 
-Once `LATEST_APPLY_RUN_ID` is set, plan, apply and seed-state fail if
+OIDC Apply requires an already recorded encrypted state. Once
+`LATEST_APPLY_RUN_ID` is set, plan, apply and seed-state fail if
 its artifact cannot be downloaded instead of carrying on with an empty
 state. To rebuild a confirmed lost state, dispatch `seed-state.yml` with
 `start_from_empty_state=true` and `expected_recovery_source` set to the
@@ -189,8 +197,8 @@ before re-enabling apply. Never chain seed and apply in the same run.
 An apply creates a repository variable named after its run-ID pointer with
 the suffix `_PENDING_APPLY` immediately before mutating resources. It is
 cleared only after a successful apply, encrypted state upload, and
-pointer publication. Any failed or cancelled apply, including a failed
-first apply with no state file, retains its marker for owner inspection.
+pointer publication. Any failed or cancelled Apply after the marker is created retains it
+for owner inspection.
 An available encrypted partial artifact is retained but does not replace
 the recorded pointer. Seed, apply and plan refuse to proceed while the
 marker exists. Backup can continue renewing the recorded artifact without
@@ -279,8 +287,9 @@ repeat that fetch and comparison before dispatching an apply or ending
 the freeze. If main has changed, stop, disable and drain apply and
 backup again, and repeat
 verification with a new or updated PR based on current main; rerunning
-the old PR head is not sufficient. Dispatch a fresh apply only for
-reviewed unapplied changes and confirm its result. If no further apply
+the old PR head is not sufficient. Dispatch a fresh Apply only for reviewed unapplied changes and confirm
+its result. While the initial no-change gate is enabled, an Apply with
+remaining changes will fail before mutation; do not bypass this gate. If no further apply
 is needed, an owner can close the corresponding apply-failure issue
 after confirming reconciliation and successful backup renewal.
 Preserve all available artifacts; recover the passphrase or use a reviewed

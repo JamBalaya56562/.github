@@ -199,10 +199,10 @@ until the production Plan and Apply trust boundaries are migrated.
 
 ## Dotgithub Apply migration
 
-The local-only `terraform-apply-oidc.yml` reusable is used by the dotgithub
-production caller. It accepts only the existing dotgithub Apply
-caller on main, with a push or manual dispatch. It shares the existing
-dotgithub state concurrency group and recovery freeze.
+The local-only `terraform-apply-oidc.yml` reusable accepts only the
+dotgithub and organization Apply callers on main, with a push or manual
+dispatch. Each uses its own existing state concurrency group and
+recovery freeze.
 
 The caller must have its own exact main federation policy and retain the
 `production` environment. The provider token has explicit repository-only

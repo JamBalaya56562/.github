@@ -47,6 +47,14 @@ resource "terraform_data" "fixture" {
   input = var.github_owner
 }
 EOF
+if [[ "$module" == github-org ]]; then
+  cat >> main.tf <<'EOF'
+variable "maintainer_repositories" {
+  type = list(string)
+  default = [".github", "coi-serviceworker", "formicarium", "paludarium", "vivarium"]
+}
+EOF
+fi
 fixture_encryption="$(cat <<EOF
 key_provider "pbkdf2" "state" {
   passphrase = "${TF_STATE_PASSPHRASE}"
@@ -87,6 +95,15 @@ printf '{"version":4,"resources":[]}' > terraform.tfstate
 expect_fail bash "$script" prepare
 mv "$tmp/encrypted" terraform.tfstate
 echo 'PASS: rejected untrusted target, broad token, invalid key, missing plan and plaintext state'
+
+if [[ "$module" == github-org ]]; then
+  cp terraform.tfstate "$tmp/before-scope"
+  expect_fail env REQUIRE_NO_CHANGES=false TF_VAR_maintainer_repositories='["outside-scope"]' bash "$script" prepare
+  grep -Fq 'Organization Plan repository scope could not be verified' "$tmp/rejected.log"
+  cmp terraform.tfstate "$tmp/before-scope"
+  rm -rf -- "$RUNNER_TEMP/${module}-oidc-apply"
+  echo 'PASS: effective out-of-scope repository rejected before mutation'
+fi
 
 bash "$script" prepare
 jq -e '.encrypted_data and .encryption_version' "$RUNNER_TEMP/${module}-oidc-apply/plan" >/dev/null

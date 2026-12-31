@@ -330,7 +330,9 @@ test('workflow ordering and state-publication gates fail closed', () => {
   assert.match(lost, /PENDING_APPLY: \$\{\{ steps\.pending_guard\.outputs\.pending \}\}/);
   assert.match(lost, /if \[ "\$PENDING_APPLY" = true \]; then[\s\S]*?Reconcile the marker first[\s\S]*?exit 1\n +fi/);
   assert.match(apply, /contains\(fromJSON\('\["success", "failure", "cancelled"\]'\), steps\.mark_pending\.outcome\) && steps\.clear_pending\.outcome != 'success'/);
-  assert.equal((workflow('test-state-workflows').match(/terraform-plan\.yml/g) || []).length, 2);
+  for (const name of ['terraform-plan', 'org-terraform-plan', 'dotgithub-terraform-plan']) {
+    assert.equal(workflow('test-state-workflows').split('".github/workflows/' + name + '.yml"').length - 1, 2);
+  }
   assert.match(apply, /steps\.artifact_guard\.outputs\.artifact_exists != 'true'/);
 
   for (const yaml of [seed, apply, backup]) {
@@ -556,6 +558,9 @@ test('OIDC Apply verifies all effective inputs despite unrelated main advancemen
     }));
     const names = ['Verify current main before minting tokens', 'Verify current main before marking Apply pending'];
     for (const name of names) {
+      const block = stepBlock(oidcApply, name);
+      assert.match(block, /MODULE_DIR: \$\{\{ steps\.auth_guard\.outputs\.module_dir \}\}/);
+      assert.match(block, /CALLER_PATH: \$\{\{ steps\.auth_guard\.outputs\.caller_path \}\}/);
       const outputs = {};
       const check = (git, core = { setOutput: (k, v) => outputs[k] = v, notice() {} }) =>
         stepScript(oidcApply, name)({ rest: { git } }, ctx, core, { env: { MODULE_DIR: dir, CALLER_PATH: callerPath } });
@@ -769,4 +774,28 @@ test('OIDC Apply retries token revocation and preserves backup eligibility only 
   assert.equal(calls, 3);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /expires automatically/);
+});
+
+test('organization scope guard rejects out-of-scope effective variables and old/new grants', () => {
+  const script = readFileSync(join(__dirname, '..', '.github', 'scripts', 'opentofu-oidc-apply.sh'), 'utf8');
+  const filter = script.match(/jq -e --arg scope "\$expected_scope" '([\s\S]*?)'/)?.[1];
+  assert.ok(filter);
+  const scope = 'aletheia-works/.github\naletheia-works/vivarium';
+  const plan = (repos, resource_changes = []) => ({ variables: { maintainer_repositories: { value: repos } }, resource_changes });
+  const grant = (before, after, unknown = false) => ({ type: 'github_team_repository', change: { before, after, after_unknown: { repository: unknown } } });
+  const samples = [
+    [plan(['.github', 'vivarium'], [grant({ repository: '.github' }, { repository: '.github' })]), true],
+    [plan(['.github'], [grant({ repository: 'vivarium' }, null)]), true],
+    [plan(['outside']), false],
+    [plan(['.github'], [grant({ repository: 'outside' }, null)]), false],
+    [plan(['.github'], [grant(null, { repository: 'outside' })]), false],
+    [plan(['.github'], [grant(null, {}, true)]), false],
+    [plan(null), false],
+    [{}, false],
+  ];
+  for (const [input, expected] of samples) {
+    const result = spawnSync('jq', ['-e', '--arg', 'scope', scope, filter], { input: JSON.stringify(input), encoding: 'utf8' });
+    assert.ifError(result.error);
+    assert.equal(result.status === 0, expected, JSON.stringify(input));
+  }
 });

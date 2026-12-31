@@ -75,6 +75,20 @@ case "${1:-}" in
     if [[ "$REQUIRE_NO_CHANGES" == true && "$code" != 0 ]]; then
       fail 'Initial OIDC Apply requires a no-change Plan'
     fi
+    if [[ "$module" == github-org ]]; then
+      # Inspect the effective saved Plan, including old grants being removed.
+      # Never print or persist the decrypted JSON.
+      if ! tofu show -json "$plan" 2>/dev/null | jq -e --arg scope "$expected_scope" '
+        ($scope | split("\n") | map(split("/")[1])) as $allowed |
+        def in_scope: type == "string" and (. as $repo | $allowed | index($repo) != null);
+        (.variables.maintainer_repositories.value | type == "array" and all(.[]; in_scope)) and
+        all(.resource_changes[]? | select(.type == "github_team_repository");
+          (.change.after_unknown.repository // false | not) and
+          all([.change.before, .change.after][] | select(. != null); .repository | in_scope))
+      ' >/dev/null 2>&1; then
+        fail "Organization Plan repository scope could not be verified"
+      fi
+    fi
     printf 'PASS: saved Plan (exit %s)\n' "$code"
     ;;
   apply)
