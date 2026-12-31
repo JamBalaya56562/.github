@@ -4,11 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Isolated verification to run
+        description: OpenTofu verification to run
         type: choice
         options:
           - read-probe
           - variables-probe
+          - plan-github-org
+          - plan-dotgithub
         default: read-probe
 
 permissions: {}
@@ -94,3 +96,107 @@ jobs:
         with:
           script: |
             await require('./.github/scripts/opentofu-oidc-variables.cjs').cleanup({ core, context, env: process.env, fetch });
+
+  plan-probe:
+    if: |
+      github.repository == 'aletheia-works/.github' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      contains(fromJSON('["plan-github-org", "plan-dotgithub"]'), inputs.operation)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: opentofu-oidc-probe
+    concurrency:
+      group: oidc-plan-probe-${{ inputs.operation }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: latest
+          tofu_wrapper: false
+      - name: Mint Variables read-only token
+        id: variables
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CLIENT_ID: ${{ vars.BOT_CLIENT_ID }}
+        with:
+          script: |
+            await require('./.github/scripts/opentofu-oidc-variables.cjs').mintVariablesToken({ core, env: process.env, fetch, access: 'read' });
+      - name: Resolve recorded state
+        id: state
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PLAN_OPERATION: ${{ inputs.operation }}
+          VARIABLES_TOKEN: ${{ steps.variables.outputs.token }}
+        with:
+          script: |
+            await require('./.github/scripts/opentofu-oidc-variables.cjs').readPlanPointer({ core, env: process.env, fetch });
+      - name: Download encrypted state
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ steps.state.outputs.artifact }}
+          path: ${{ runner.temp }}/opentofu-state-plan
+          run-id: ${{ steps.state.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # The org Actions event-policy GET requires Administration write.
+      # Scope to the five repositories managed by the org module.
+      - name: Mint organization Plan token
+        if: inputs.operation == 'plan-github-org'
+        id: org-app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          owner: aletheia-works
+          repositories: .github,coi-serviceworker,formicarium,paludarium,vivarium
+          permission-organization-administration: write
+          permission-members: read
+          permission-organization-custom-org-roles: read
+          permission-administration: read
+          permission-actions: read
+      # The repository ruleset GET requires Administration write.
+      - name: Mint dotgithub Plan token
+        if: inputs.operation == 'plan-dotgithub'
+        id: dotgithub-app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          owner: aletheia-works
+          repositories: .github
+          permission-administration: write
+          permission-actions: read
+          permission-issues: read
+          permission-contents: read
+      - name: Plan reviewed main against recorded state
+        env:
+          PLAN_OPERATION: ${{ inputs.operation }}
+          MODULE_DIR: ${{ steps.state.outputs.directory }}
+          STATE_FILE: ${{ runner.temp }}/opentofu-state-plan/terraform.tfstate
+          GH_TOKEN: ${{ steps.org-app.outputs.token || steps.dotgithub-app.outputs.token }}
+          TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}
+        run: bash .github/scripts/opentofu-oidc-live-plan.sh
+      - name: Verify the state pointer is unchanged
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PLAN_OPERATION: ${{ inputs.operation }}
+          VARIABLES_TOKEN: ${{ steps.variables.outputs.token }}
+          EXPECTED_RUN_ID: ${{ steps.state.outputs.run_id }}
+        with:
+          script: |
+            await require('./.github/scripts/opentofu-oidc-variables.cjs').readPlanPointer({ core, env: process.env, fetch, requireExpected: true });
+      - name: Revoke Variables read-only token
+        if: always() && steps.variables.outputs.token != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          VARIABLES_TOKEN: ${{ steps.variables.outputs.token }}
+        with:
+          script: |
+            await require('./.github/scripts/opentofu-oidc-variables.cjs').revokeVariablesToken({ core, token: process.env.VARIABLES_TOKEN, fetch });

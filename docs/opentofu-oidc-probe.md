@@ -162,3 +162,30 @@ The released PAT reusable workflow retains its original permission
 cap and interface for other callers that have not yet migrated.
 Neither local backup has a PAT fallback; retain the existing PAT
 until its remaining consumers are verified and migrated.
+
+## Recorded state Plan verification
+
+The existing main-only, manually dispatched OpenTofu workflow has
+`plan-github-org` and `plan-dotgithub` operations. These use the
+recorded encrypted production state in an isolated runner directory
+and the reviewed main configuration, with no Apply or state upload.
+They do not execute an unreviewed pull request's configuration.
+
+A separate Variables read-only token resolves the exact live state
+pointer, rejects an unresolved apply, and rechecks the pointer and
+marker after the Plan. The provider token is scoped to the repositories
+managed by the selected module. Organization Administration write is
+necessary for the organization Actions policy GET; repository
+Administration write is necessary for the dotgithub ruleset GET.
+Other permissions are explicitly limited to the reads required.
+No token is used to mutate resources in these operations.
+
+The state passphrase is scoped to the Plan step. The script refuses
+plaintext state, initializes with the committed provider lock, keeps the
+local plan and diagnostics in temporary storage, reports only action
+counts and cleans up. It never prints plan contents or uploads state
+or plan files. The tokens are revoked on normal completion or failure.
+
+This verifies the real Plan against main, not write capability or an
+unreviewed pull request. The existing PAT workflows remain in place
+until the production Plan and Apply trust boundaries are migrated.

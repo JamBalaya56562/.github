@@ -42,7 +42,8 @@ function probeValues(env, context) {
   return { name, path: variables + '/' + name, created: 'probe-created:' + env.PROBE_MARKER, updated: 'probe-updated:' + env.PROBE_MARKER };
 }
 
-async function mintVariablesToken({ core, env, fetch }) {
+async function mintVariablesToken({ core, env, fetch, access = 'write' }) {
+  if (!['read', 'write'].includes(access)) throw new Error('Invalid Variables permission');
   if (!env.CLIENT_ID) throw new Error('Missing App client ID');
   const query = '?client_id=' + encodeURIComponent(env.CLIENT_ID);
   let oidc;
@@ -58,7 +59,7 @@ async function mintVariablesToken({ core, env, fetch }) {
       installation.account?.login !== 'aletheia-works') throw new Error('Unexpected app installation');
   const { data: issued } = await request(fetch, 'POST', '/app/installations/' + installation.id + '/access_tokens' + query, oidc, [201], {
     repositories: ['.github'],
-    permissions: { actions_variables: 'write' },
+    permissions: { actions_variables: access },
   });
   const token = issued?.token;
   if (typeof token !== 'string' || !token) throw new Error('Missing installation token');
@@ -66,7 +67,7 @@ async function mintVariablesToken({ core, env, fetch }) {
   // Export immediately so the separate always-run cleanup can revoke even
   // when validation below fails. Never export an unmasked credential.
   core.setOutput('token', token);
-  if (issued.permissions?.actions_variables !== 'write' ||
+  if (issued.permissions?.actions_variables !== access ||
       Object.entries(issued.permissions).some(([key, value]) =>
         key !== 'actions_variables' && !(key === 'metadata' && value === 'read'))) {
     throw new Error('Unexpected installation token permissions; refusing to write');
@@ -76,7 +77,7 @@ async function mintVariablesToken({ core, env, fetch }) {
       repos.repositories[0].full_name !== 'aletheia-works/.github') {
     throw new Error('Unexpected installation token repository scope; refusing to write');
   }
-  core.info('PASS: token restricted to .github and Variables write');
+  core.info('PASS: token restricted to .github and Variables ' + access);
   return token;
 }
 
@@ -93,6 +94,29 @@ async function revokeVariablesToken({ core, token, fetch }) {
   core.setSecret(token);
   await request(fetch, 'DELETE', '/installation/token', token, [204]);
   core.info('PASS: installation token revoked');
+}
+
+async function readPlanPointer({ core, env, fetch, requireExpected = false }) {
+  if (requireExpected && !/^[1-9][0-9]*$/.test(env.EXPECTED_RUN_ID ?? '')) throw new Error('Missing expected Plan state pointer');
+  const target = {
+    'plan-github-org': { variable: 'LATEST_APPLY_RUN_ID', artifact: 'terraform-state', directory: 'infra/github-org' },
+    'plan-dotgithub': { variable: 'LATEST_APPLY_RUN_ID_DOTGITHUB', artifact: 'terraform-state-dotgithub', directory: 'infra/dotgithub' },
+  };
+  if (!Object.hasOwn(target, env.PLAN_OPERATION) || !env.VARIABLES_TOKEN) throw new Error('Unexpected Plan target');
+  const { variable, artifact, directory } = target[env.PLAN_OPERATION];
+  const marker = await request(fetch, 'GET', variables + '/' + variable + '_PENDING_APPLY', env.VARIABLES_TOKEN, [200, 404]);
+  if (marker.status !== 404) throw new Error('Unresolved apply; refusing to plan');
+  // A missing marker is meaningful only when repository variables are readable.
+  await request(fetch, 'GET', variables + '?per_page=1', env.VARIABLES_TOKEN, [200]);
+  const { data } = await request(fetch, 'GET', variables + '/' + variable, env.VARIABLES_TOKEN, [200]);
+  if (data?.name !== variable || typeof data.value !== 'string' || !/^[1-9][0-9]*$/.test(data.value)) {
+    throw new Error('Missing or invalid recorded state pointer');
+  }
+  if (env.EXPECTED_RUN_ID && data.value !== env.EXPECTED_RUN_ID) throw new Error('Recorded state changed during plan; discard result');
+  core.setOutput('run_id', data.value);
+  core.setOutput('artifact', artifact);
+  core.setOutput('directory', directory);
+  core.info('PASS: recorded state pointer and pending marker checked');
 }
 
 async function probe({ core, context, env, fetch }) {
@@ -138,4 +162,4 @@ async function cleanup({ core, context, env, fetch }) {
   }
 }
 
-module.exports = { mint, probe, cleanup, mintVariablesToken, revokeVariablesToken };
+module.exports = { mint, probe, cleanup, mintVariablesToken, revokeVariablesToken, readPlanPointer };
