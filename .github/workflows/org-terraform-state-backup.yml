@@ -18,10 +18,13 @@ on:
       - completed
 
   workflow_dispatch:
+    inputs:
+      use_oidc:
+        description: Renew the recorded encrypted state using the OIDC pilot
+        type: boolean
+        default: false
 
-permissions:
-  contents: read
-  actions: write
+permissions: {}
 
 jobs:
   backup:
@@ -30,8 +33,15 @@ jobs:
     # a failed apply from renewing the artifact.
     if: |
       github.repository_owner == 'aletheia-works' &&
+      (github.event_name != 'workflow_dispatch' || !inputs.use_oidc) &&
       (github.event_name != 'workflow_run' ||
-       github.event.workflow_run.conclusion == 'success')
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == 'main' &&
+        contains(fromJSON('["push", "workflow_dispatch"]'), github.event.workflow_run.event)))
+    permissions:
+      contents: read
+      actions: write
     uses: ./.github/workflows/terraform-state-backup.yml
     with:
       state_artifact_name: terraform-state
@@ -40,3 +50,20 @@ jobs:
       working_directory: infra/github-org
     secrets:
       TF_TOKEN_GITHUB: ${{ secrets.TF_TOKEN_GITHUB }}
+
+  backup-oidc:
+    if: |
+      github.repository == 'aletheia-works/.github' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.use_oidc
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
+    uses: ./.github/workflows/terraform-state-backup-oidc.yml
+    with:
+      state_artifact_name: terraform-state
+      state_run_id_variable: LATEST_APPLY_RUN_ID
+      module_label: github-org
+      working_directory: infra/github-org

@@ -42,10 +42,8 @@ function probeValues(env, context) {
   return { name, path: variables + '/' + name, created: 'probe-created:' + env.PROBE_MARKER, updated: 'probe-updated:' + env.PROBE_MARKER };
 }
 
-async function mint({ core, context, env, fetch }) {
+async function mintVariablesToken({ core, env, fetch }) {
   if (!env.CLIENT_ID) throw new Error('Missing App client ID');
-  const name = identity(env, context);
-  const marker = randomUUID();
   const query = '?client_id=' + encodeURIComponent(env.CLIENT_ID);
   let oidc;
   try {
@@ -78,10 +76,23 @@ async function mint({ core, context, env, fetch }) {
       repos.repositories[0].full_name !== 'aletheia-works/.github') {
     throw new Error('Unexpected installation token repository scope; refusing to write');
   }
+  core.info('PASS: token restricted to .github and Variables write');
+  return token;
+}
+
+async function mint({ core, context, env, fetch }) {
+  const name = identity(env, context);
+  const marker = randomUUID();
+  await mintVariablesToken({ core, env, fetch });
   core.setOutput('name', name);
   core.setOutput('marker', marker);
   core.setOutput('scoped', 'true');
-  core.info('PASS: token restricted to .github and Variables write');
+}
+
+async function revokeVariablesToken({ core, token, fetch }) {
+  core.setSecret(token);
+  await request(fetch, 'DELETE', '/installation/token', token, [204]);
+  core.info('PASS: installation token revoked');
 }
 
 async function probe({ core, context, env, fetch }) {
@@ -123,9 +134,8 @@ async function cleanup({ core, context, env, fetch }) {
       }
     }
   } finally {
-    await request(fetch, 'DELETE', '/installation/token', token, [204]);
-    core.info('PASS: installation token revoked');
+    await revokeVariablesToken({ core, token, fetch });
   }
 }
 
-module.exports = { mint, probe, cleanup };
+module.exports = { mint, probe, cleanup, mintVariablesToken, revokeVariablesToken };
