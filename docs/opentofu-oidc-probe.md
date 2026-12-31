@@ -204,10 +204,14 @@ dotgithub and organization Apply callers on main, with a push or manual
 dispatch. Each uses its own existing state concurrency group and
 recovery freeze.
 
-The caller must have its own exact main federation policy and retain the
-`production` environment. The provider token has explicit repository-only
-permissions; the separate Variables write token manages the pending marker
-and state pointer. Neither token uses a PAT.
+Each caller must have its own exact main federation policy and retain the
+`production` environment. The dotgithub provider token has explicit
+repository-only permissions. The organization provider token additionally
+has organization Administration write, Members write and custom
+organization roles read permissions; these organization grants are not
+limited by the five-repository token scope. Each caller uses a separate
+Variables write token to manage its own pending marker and state pointer.
+Neither token uses a PAT.
 
 The initial no-change Apply was verified on December 31, 2026:
 [Apply run](https://github.com/aletheia-works/.github/actions/runs/52947207157)
@@ -238,7 +242,8 @@ marker with a read-only token and report unresolved or unverifiable
 recovery; they cannot apply changes. Use a fresh current-main run after
 verifying state.
 Apply trigger paths are covered by the PR Plan.
-The recovery docs and legacy workflows for other modules remain unchanged.
+Legacy consumer workflows remain unchanged. The local module recovery
+procedures are documented in their respective READMEs.
 
 The provider scope is checked during Plan, before the pending marker is
 created. Token revocation is retried; if the Variables token cannot be

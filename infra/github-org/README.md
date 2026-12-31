@@ -112,8 +112,13 @@ and Actions read permissions. A separate Variables token is confined to
 `.github`. Organization permissions themselves remain organization-wide. The saved
 Plan is checked to ensure each configured maintainer repository and
 each affected team repository is within the verified token scope before
-creating the pending marker. Update the fixed token scope in sync with
-repository configuration.
+creating the pending marker. After the initial no-change proof and
+normal Apply are enabled, add a repository to both fixed token allowlists
+(the shared Apply workflow's organization provider-token `repositories` and the script's expected
+scope) before or with its team grant. To remove a repository, first
+remove its grant from `maintainer_repositories` while retaining access
+in both token allowlists. Verify that Apply and backup succeeded and the
+grant was removed; only then narrow both allowlists in a second PR.
 The workflow uses the recorded encrypted state, applies only the exact
 saved encrypted Plan, and preserves the existing pending marker and
 backup concurrency group. Apply reruns never mutate state: inspect the

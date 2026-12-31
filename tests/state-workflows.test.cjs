@@ -790,6 +790,7 @@ test('organization scope guard rejects out-of-scope effective variables and old/
     [plan(['.github'], [grant({ repository: 'outside' }, null)]), false],
     [plan(['.github'], [grant(null, { repository: 'outside' })]), false],
     [plan(['.github'], [grant(null, {}, true)]), false],
+    [plan(['.github'], [grant(null, { repository: '.github' }, true)]), false],
     [plan(null), false],
     [{}, false],
   ];
