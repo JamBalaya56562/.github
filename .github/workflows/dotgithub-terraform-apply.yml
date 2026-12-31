@@ -1,8 +1,7 @@
 name: Dotgithub Terraform Apply
 
-# The existing entrypoint owns the dotgithub state writer. The first OIDC
-# Apply is restricted to an unchanged Plan until its state publication
-# and automatic backup have been verified.
+# The trusted main entrypoint owns the dotgithub OIDC state writer.
+# Apply the exact encrypted saved Plan after reviewed changes merge.
 on:
   push:
     branches:
@@ -27,6 +26,6 @@ jobs:
       id-token: write
     uses: ./.github/workflows/terraform-apply-oidc.yml
     with:
-      require_no_changes: true
+      require_no_changes: false
     secrets:
       TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}

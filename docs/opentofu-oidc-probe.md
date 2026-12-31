@@ -197,7 +197,7 @@ This verifies the real Plan against main, not write capability or an
 unreviewed pull request. The existing PAT workflows remain in place
 until the production Plan and Apply trust boundaries are migrated.
 
-## Preparing the dotgithub Apply migration
+## Dotgithub Apply migration
 
 The local-only `terraform-apply-oidc.yml` reusable is used by the dotgithub
 production caller. It accepts only the existing dotgithub Apply
@@ -209,24 +209,31 @@ The caller must have its own exact main federation policy and retain the
 permissions; the separate Variables write token manages the pending marker
 and state pointer. Neither token uses a PAT.
 
-The initial migration must use `require_no_changes: true`, the default.
-The workflow saves an encrypted Plan, verifies that its result is unchanged
-before creating the pending marker, and applies the exact saved Plan.
-If drift is detected, the initial verification stops before mutation.
-After successful owner-verified state publication and automatic backup,
-normal mode can use `require_no_changes: false` to apply reviewed changes.
-The initial switch itself requires separate owner coordination because a
-caller change on main triggers a production Apply. Register the federation
-policy before merging the caller switch; it must match the caller workflow,
-main, and only push and workflow_dispatch events.
+The initial no-change Apply was verified on December 31, 2026:
+[Apply run](https://github.com/aletheia-works/.github/actions/runs/52947207157)
+and its [automatic backup](https://github.com/aletheia-works/.github/actions/runs/52947537096)
+both succeeded, with identical encrypted state bytes. The dotgithub caller
+now uses `require_no_changes: false` for reviewed configuration changes
+on main. The reusable keeps the default of true for future migration
+pilots. The workflow applies the exact encrypted saved Plan, with state
+pointer and pending-marker guards unchanged.
 
 The workflow retains encrypted partial state and the pending marker when an
 Apply fails or is interrupted. It never advances the pointer until a
 successful Apply and encrypted artifact upload, and it checks ownership
 before clearing the marker. It refuses a missing or unreadable live pointer.
 Plan and raw diagnostics stay on the ephemeral runner and are deleted;
-only the encrypted state can be uploaded. The existing recovery docs and
-legacy workflows for all other modules remain unchanged.
+only the encrypted state can be uploaded. The raw Apply JSON output stays
+private; only counts, heuristic error classes and allowlisted resource types/actions
+are published in logs. Both pre-mint and pre-marker checks require current
+main to have the same Apply inputs, including the entire module tree and
+caller/reusable/scripts. Unrelated changes are permitted; a changed or
+unverifiable input fails closed. Apply reruns only inspect the pending
+marker with a read-only token and report unresolved or unverifiable
+recovery; they cannot apply changes. Use a fresh current-main run after
+verifying state.
+Apply trigger paths are covered by the PR Plan.
+The recovery docs and legacy workflows for other modules remain unchanged.
 
 The provider scope is checked during Plan, before the pending marker is
 created. Token revocation is retried; if the Variables token cannot be

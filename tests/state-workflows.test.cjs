@@ -514,19 +514,97 @@ test('OIDC and legacy backup retain identical state guards and artifact handling
 });
 
 const oidcApply = workflow('terraform-apply-oidc');
-test('dotgithub caller enables only the no-change OIDC proof on trusted main', () => {
+test('dotgithub caller enables normal OIDC Apply only on trusted main', () => {
   const caller = workflow('dotgithub-terraform-apply');
   assert.match(caller, /^name: Dotgithub Terraform Apply$/m);
   assert.match(caller, /push:\n    branches:\n      - main/);
   assert.match(caller, /workflow_dispatch:/);
   assert.match(caller, /github\.repository == 'aletheia-works\/\.github' && github\.ref == 'refs\/heads\/main' && contains\(fromJSON\('\["push", "workflow_dispatch"\]'\), github\.event_name\)/);
   assert.match(caller, /permissions:\n      contents: read\n      actions: write\n      issues: write\n      id-token: write/);
-  assert.match(caller, /uses: \.\/\.github\/workflows\/terraform-apply-oidc\.yml\n    with:\n      require_no_changes: true/);
+  assert.match(caller, /uses: \.\/\.github\/workflows\/terraform-apply-oidc\.yml\n    with:\n      require_no_changes: false/);
   assert.match(caller, /secrets:\n      TF_STATE_PASSPHRASE: \$\{\{ secrets\.TF_STATE_PASSPHRASE \}\}/);
   assert.doesNotMatch(caller, /TF_TOKEN_GITHUB|private-key:|pull_request_target:|workflows\/terraform-apply\.yml'/);
   const backupCaller = workflow('dotgithub-terraform-state-backup');
   assert.match(backupCaller, /- "Dotgithub Terraform Apply"/);
   assert.match(backupCaller, /github\.event\.workflow_run\.path == '\.github\/workflows\/dotgithub-terraform-apply\.yml'/);
+});
+
+
+test('dotgithub Plan covers every automatic Apply trigger', () => {
+  const paths = yaml => [...yaml.matchAll(/^      - '([^']+)'$/gm)].map(m => m[1]);
+  const caller = workflow('dotgithub-terraform-apply');
+  const planCaller = workflow('dotgithub-terraform-plan');
+  for (const path of paths(caller)) {
+    if (path !== 'main') assert.ok(paths(planCaller).includes(path), path);
+  }
+});
+
+test('OIDC Apply verifies all effective inputs despite unrelated main advancement', async () => {
+  const ctx = { ...context, repo: { owner: 'aletheia-works', repo: '.github' }, sha: 'a'.repeat(40) };
+  const tip = 'b'.repeat(40);
+  const paths = [...workflow('dotgithub-terraform-apply').matchAll(/^      - '([^']+)'$/gm)]
+    .map(m => m[1]).filter(path => path !== 'main').map(path => path.replace(/\/\*\*$/, ''));
+  const entries = paths.map(path => ({
+    path, type: path === 'infra/dotgithub' ? 'tree' : 'blob',
+    mode: path === 'infra/dotgithub' ? '040000' : '100644', sha: 'c'.repeat(40),
+  }));
+  const names = ['Verify current main before minting tokens', 'Verify current main before marking Apply pending'];
+  for (const name of names) {
+    const outputs = {};
+    const check = (git, core = { setOutput: (k, v) => outputs[k] = v, notice() {} }) =>
+      stepScript(oidcApply, name)({ rest: { git } }, ctx, core, {});
+    await check({ getRef: async params => {
+      assert.deepEqual(params, { ...ctx.repo, ref: 'heads/main' });
+      return { data: { object: { sha: ctx.sha } } };
+    }});
+    const git = current => ({
+      getRef: async () => ({ data: { object: { sha: tip } } }),
+      getCommit: async ({ commit_sha }) => ({ data: { tree: { sha: commit_sha } } }),
+      getTree: async ({ tree_sha, recursive }) => {
+        assert.equal(recursive, 'true');
+        return { data: { tree: tree_sha === ctx.sha ? entries : current, truncated: false } };
+      },
+    });
+    await check(git([...entries, { path: 'unrelated.md', type: 'blob', sha: tip, mode: '100644' }]));
+    for (const path of paths) {
+      await assert.rejects(() => check(git(entries.map(e => e.path === path ? { ...e, sha: tip } : e))), /inputs changed on main/);
+      assert.equal(outputs.superseded, 'true');
+    }
+    await assert.rejects(() => check(git(entries.map(e => e.path === paths[1] ? { ...e, mode: '100755' } : e))), /inputs changed/);
+    await assert.rejects(() => check(git(entries.slice(1))), /tree entry/);
+    await assert.rejects(() => check(git(entries.map(e => e.path === paths[1] ? { ...e, mode: '120000' } : e))), /tree entry/);
+    await assert.rejects(() => check({ ...git(entries), getTree: async () => ({ data: { truncated: true } }) }), /truncated/);
+    await assert.rejects(() => check({ ...git(entries), getRef: async () => ({ data: {} }) }), /SHA unavailable/);
+    await assert.rejects(() => check({ ...git(entries), getCommit: failApi(503) }), /503/);
+    await assert.rejects(() => check({ getRef: failApi(503) }), /503/);
+  }
+  assert.equal(stepScript(oidcApply, names[0]).toString(), stepScript(oidcApply, names[1]).toString());
+  assert.ok(oidcApply.indexOf('      - name: ' + names[0]) < oidcApply.indexOf('      - name: Mint scoped Variables token'));
+  assert.ok(oidcApply.indexOf('      - name: Prepare saved Plan') < oidcApply.indexOf('      - name: ' + names[1]));
+  assert.ok(oidcApply.indexOf('      - name: ' + names[1]) < oidcApply.indexOf('      - name: Mark apply pending'));
+});
+
+test('OIDC Apply failure notification distinguishes superseded preflight from pending recovery', async () => {
+  const issues = [];
+  const api = { listForRepo: async () => ({ data: [] }), create: async item => issues.push(item) };
+  const env = { WORKING_DIRECTORY: 'infra/dotgithub', PENDING_VARIABLE: 'TEST_STATE', APPLY_OUTCOME: 'skipped', MARK_PENDING: 'skipped', PREFLIGHT_FAILED: 'true' };
+  await run(oidcApply, 'Notify on failure', { ...env, SUPERSEDED: 'true' }, {}, api);
+  assert.match(issues.at(-1).body, /inputs changed on main/);
+  assert.match(issues.at(-1).body, /No mutation started.*verify the state pointer and pending marker.*fresh Apply on current main/);
+  await run(oidcApply, 'Notify on failure', env, {}, api);
+  assert.match(issues.at(-1).body, /current main inputs could not be verified/);
+  await run(oidcApply, 'Notify on failure', { ...env, PENDING_RUN_ID: '333' }, {}, api);
+  assert.match(issues.at(-1).body, /blocked before mutation/);
+  assert.match(issues.at(-1).body, /inspect run 333.*TEST_STATE_PENDING_APPLY/);
+  assert.doesNotMatch(issues.at(-1).body, /No mutation started/);
+  for (const outcome of ['failure', 'cancelled']) {
+    await run(oidcApply, 'Notify on failure', { ...env, PREFLIGHT_FAILED: 'false', MARK_PENDING: outcome }, {}, api);
+    assert.match(issues.at(-1).body, /TEST_STATE_PENDING_APPLY.*did not complete.*apply did not start.*verify whether the marker exists/);
+    await run(oidcApply, 'Notify on failure', { ...env, PREFLIGHT_FAILED: 'false', MARK_PENDING: 'success', APPLY_OUTCOME: 'success', CLEAR_PENDING: outcome }, {}, api);
+    assert.match(issues.at(-1).body, /marker clearance attempt did not complete.*verify the recorded pointer/);
+  }
+  assert.match(stepBlock(oidcApply, 'Notify on failure'), /always\(\) && steps\.auth_guard\.outcome == 'success'/);
+  assert.match(stepBlock(oidcApply, 'Remove private saved Plan'), /if: always\(\) && steps\.checkout\.outcome == 'success'/);
 });
 
 test('OIDC Apply authenticates only from its exact trusted main caller', async () => {
@@ -536,10 +614,18 @@ test('OIDC Apply authenticates only from its exact trusted main caller', async (
     ref: 'refs/heads/main',
     eventName: 'push',
   };
-  const env = { GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/dotgithub-terraform-apply.yml@refs/heads/main' };
-  const check = (ctx, e = env) => stepScript(oidcApply, step)({}, ctx, {}, { env: e });
+  const env = { GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/dotgithub-terraform-apply.yml@refs/heads/main', GITHUB_RUN_ATTEMPT: '1' };
+  const outputs = {};
+  const core = { setOutput: (k, v) => outputs[k] = v, notice() {} };
+  const check = (ctx, e = env) => stepScript(oidcApply, step)({}, ctx, core, { env: e });
   await check(trusted);
+  assert.equal(outputs.rerun, 'false');
   await check({ ...trusted, eventName: 'workflow_dispatch' });
+  assert.equal(outputs.rerun, 'false');
+  await check(trusted, { ...env, GITHUB_RUN_ATTEMPT: '2' });
+  assert.equal(outputs.rerun, 'true');
+  await assert.rejects(() => check(trusted, { ...env, GITHUB_RUN_ATTEMPT: undefined }), /Invalid Apply attempt/);
+  await assert.rejects(() => check(trusted, { ...env, GITHUB_RUN_ATTEMPT: '0' }), /Invalid Apply attempt/);
   for (const ctx of [
     { ...trusted, repo: { owner: 'fork', repo: '.github' } },
     { ...trusted, repo: { owner: 'aletheia-works', repo: 'other' } },
@@ -547,8 +633,56 @@ test('OIDC Apply authenticates only from its exact trusted main caller', async (
     { ...trusted, eventName: 'pull_request_target' },
     { ...trusted, eventName: 'workflow_run' },
   ]) await assert.rejects(() => check(ctx), /trusted dotgithub main entrypoint/);
-  await assert.rejects(() => check(trusted, { GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/org-terraform-apply.yml@refs/heads/main' }), /trusted dotgithub main entrypoint/);
+  await assert.rejects(() => check(trusted, { ...env, GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/org-terraform-apply.yml@refs/heads/main' }), /trusted dotgithub main entrypoint/);
   assert.ok(oidcApply.indexOf('      - name: ' + step) < oidcApply.indexOf('      - name: Mint scoped Variables token'));
+});
+
+
+test('OIDC reruns read the pending marker but cannot mint provider credentials or apply', async () => {
+  const workflowText = oidcApply;
+  const steps = ['Mint scoped Variables token', 'Guard unresolved apply', 'Refuse Apply rerun after pending check', 'Mint scoped provider token', 'Require a new state artifact', 'Prepare saved Plan', 'Mark apply pending'];
+  for (let i = 1; i < steps.length; i++) {
+    assert.ok(workflowText.indexOf('      - name: ' + steps[i - 1]) < workflowText.indexOf('      - name: ' + steps[i]), steps[i]);
+  }
+  assert.match(stepBlock(workflowText, 'Verify current main before minting tokens'), /if: steps\.auth_guard\.outputs\.rerun == 'false'/);
+  assert.match(stepBlock(workflowText, 'Refuse Apply rerun after pending check'), /if: steps\.auth_guard\.outputs\.rerun == 'true'[\s\S]*?exit 1/);
+  assert.match(stepBlock(workflowText, 'Mint scoped provider token'), /if: steps\.auth_guard\.outputs\.rerun == 'false'/);
+  const mint = 'Mint scoped Variables token';
+  assert.match(stepBlock(workflowText, mint), /VARIABLES_ACCESS: \$\{\{ steps\.auth_guard\.outputs\.rerun == 'true' && 'read' \|\| 'write' \}\}/);
+  for (const access of ['read', 'write']) {
+    let actual = null;
+    await stepScript(workflowText, mint)({}, {}, {}, { env: { VARIABLES_ACCESS: access } }, () => ({
+      mintVariablesToken: async options => { actual = options.access; },
+    }));
+    assert.equal(actual, access);
+  }
+  const pending = 'Guard unresolved apply';
+  const observed = {};
+  const check = actions => stepScript(workflowText, pending)({ rest: { actions } }, context,
+    { setOutput: (key, value) => observed[key] = value },
+    { env: { STATE_RUN_ID_VARIABLE: 'LATEST_APPLY_RUN_ID_DOTGITHUB' } });
+  await check({ getRepoVariable: failApi(404), listRepoVariables: ok });
+  assert.equal(observed.pending_run_id, undefined);
+  await assert.rejects(() => check({ getRepoVariable: failApi(403) }), /403/);
+  await assert.rejects(() => check({ getRepoVariable: failApi(404), listRepoVariables: failApi(503) }), /503/);
+  assert.equal(observed.pending_run_id, undefined);
+  await assert.rejects(() => check({ getRepoVariable: get('invalid') }), /unresolved apply/);
+  assert.equal(observed.pending_run_id, 'unknown');
+  await assert.rejects(() => check({ getRepoVariable: get('333') }), /unresolved apply/);
+  assert.equal(observed.pending_run_id, '333');
+  const notify = stepBlock(workflowText, 'Notify on failure');
+  assert.match(notify, /\(\(steps\.auth_guard\.outputs\.rerun == 'true' && steps\.pending_guard\.outcome != 'success'\) \|\|\n\s+\(steps\.auth_guard\.outputs\.rerun == 'false' &&/);
+  assert.match(notify, /RERUN_MARKER_UNVERIFIED: \$\{\{ steps\.auth_guard\.outputs\.rerun == 'true' && steps\.pending_guard\.outcome != 'success' && steps\.pending_guard\.outputs\.pending_run_id == '' \}\}/);
+  const issues = [];
+  await run(workflowText, 'Notify on failure', { WORKING_DIRECTORY: 'infra/dotgithub', PENDING_VARIABLE: 'LATEST_APPLY_RUN_ID_DOTGITHUB', PENDING_RUN_ID: observed.pending_run_id, APPLY_OUTCOME: 'skipped', MARK_PENDING: 'skipped' }, {}, { listForRepo: async () => ({ data: [] }), create: async issue => issues.push(issue) });
+  assert.match(issues[0].body, /blocked before mutation by an earlier unresolved apply/);
+  assert.match(issues[0].body, /inspect run 333.*LATEST_APPLY_RUN_ID_DOTGITHUB_PENDING_APPLY/);
+  await run(workflowText, 'Notify on failure', { WORKING_DIRECTORY: 'infra/dotgithub', PENDING_VARIABLE: 'LATEST_APPLY_RUN_ID_DOTGITHUB', RERUN_MARKER_UNVERIFIED: 'true', APPLY_OUTCOME: 'skipped', MARK_PENDING: 'skipped' }, {}, { listForRepo: async () => ({ data: [] }), create: async issue => issues.push(issue) });
+  assert.match(issues[1].body, /rerun could not verify the pending marker/);
+  assert.match(issues[1].body, /earlier attempt may have left unresolved state.*verify the state pointer and pending marker/i);
+  assert.match(issues[1].body, /Never clear an unverified marker/);
+  assert.doesNotMatch(issues[1].body, /blocked before mutation by an earlier unresolved apply/);
+  assert.match(stepBlock(workflowText, 'Revoke scoped Variables token'), /if: always\(\) && steps\.oidc\.outputs\.token != ''/);
 });
 
 test('OIDC Apply keeps the state writer contract and separate scoped tokens', () => {
@@ -562,7 +696,7 @@ test('OIDC Apply keeps the state writer contract and separate scoped tokens', ()
   for (let i = 1; i < order.length; i++) {
     assert.ok(oidcApply.indexOf('      - name: ' + order[i-1]) < oidcApply.indexOf('      - name: ' + order[i]), order[i]);
   }
-  for (const step of ['Guard unresolved apply', 'Require a new state artifact', 'Update latest apply run ID', 'Clear reconciled apply marker', 'Notify on failure', 'Auto-close resolved failure issue']) {
+  for (const step of ['Guard unresolved apply', 'Require a new state artifact', 'Update latest apply run ID', 'Clear reconciled apply marker', 'Auto-close resolved failure issue']) {
     assert.equal(stepScript(oidcApply, step).toString(), stepScript(apply, step).toString(), step);
   }
   for (const step of ['Guard unresolved apply', 'Resolve recorded state', 'Mark apply pending', 'Update latest apply run ID', 'Clear reconciled apply marker']) {

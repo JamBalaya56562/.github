@@ -91,3 +91,24 @@ bash "$script" apply
 TF_ENCRYPTION="$fixture_encryption" tofu show -json terraform.tfstate | jq -e '[.values.root_module.resources[].address] | sort == ["terraform_data.fixture","terraform_data.second"]' >/dev/null
 jq -e '.encrypted_data and .encryption_version' terraform.tfstate >/dev/null
 echo 'PASS: real encrypted changed Plan and Apply in normal mode'
+
+# A real synthetic failed provisioner is summarized without raw details.
+rm -rf -- "$RUNNER_TEMP/dotgithub-oidc-apply"
+cat >> main.tf <<'EOF'
+resource "terraform_data" "failure" {
+  provisioner "local-exec" {
+    command = "echo SYNTHETIC_PRIVATE_DIAGNOSTIC && exit 17"
+  }
+}
+EOF
+REQUIRE_NO_CHANGES=false bash "$script" prepare
+expect_fail bash "$script" apply
+grep -Fq 'Apply diagnostics (exit 1):' "$tmp/rejected.log"
+grep -Fq '"classes":["provisioner"]' "$tmp/rejected.log"
+grep -Fq '"failed_actions":{"create":1}' "$tmp/rejected.log"
+if grep -Fq 'SYNTHETIC_PRIVATE_DIAGNOSTIC' "$tmp/rejected.log"; then
+  echo 'FAIL: leaked raw failure diagnostic'
+  exit 1
+fi
+jq -e '.encrypted_data and .encryption_version' terraform.tfstate >/dev/null
+echo 'PASS: real failed Apply is classified without exposing private diagnostics'

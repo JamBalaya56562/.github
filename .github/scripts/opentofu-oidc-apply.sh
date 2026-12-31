@@ -69,9 +69,43 @@ case "${1:-}" in
     ;;
   apply)
     [[ -f "$plan" && ! -L "$plan" ]] || fail 'Saved Plan missing'
-    if ! tofu apply -input=false -no-color "$plan" > "$plan_dir/apply.log" 2>&1; then
-      fail 'OpenTofu Apply failed; reconcile the pending state'
+    # The machine-readable UI includes sensitive values and raw diagnostics.
+    # Keep it private; emit counts and allowlisted classifications only.
+    code=0
+    tofu apply -json -input=false -no-color "$plan" > "$plan_dir/apply.log" 2>&1 || code=$?
+    if summary="$(jq -Rsc '
+      def diagnostic_class:
+        ((.diagnostic.summary // "") + " " + (.diagnostic.detail // "")) |
+        if test("rate.limit|too many requests|(^|[^0-9])429([^0-9]|$)"; "i") then "rate-limit"
+        elif test("unauthorized|forbidden|permission denied|(^|[^0-9])(401|403)([^0-9]|$)"; "i") then "authorization"
+        elif test("timeout|timed out|connection refused|connection reset|no such host"; "i") then "network"
+        elif test("local-exec provisioner|remote-exec provisioner"; "i") then "provisioner"
+        elif test("(^|[^0-9])(404|409|422)([^0-9]|$)"; "i") then "API rejected request"
+        elif test("(^|[^0-9])5[0-9]{2}([^0-9]|$)"; "i") then "server error"
+        else "other" end;
+      def count_field: type == "number" and . >= 0 and . == floor;
+      [split("\n")[] | fromjson? | select(type == "object")] |
+      {
+        errors: ([.[] | select(.type == "diagnostic" and (.diagnostic | type) == "object" and .diagnostic.severity == "error")] | length),
+        classes: ([.[] | select(.type == "diagnostic" and (.diagnostic | type) == "object" and .diagnostic.severity == "error") | try diagnostic_class catch "other"] | unique),
+        failed_actions: ([.[] | select(.type == "apply_errored") |
+          (.hook.action // "unknown") |
+          if IN("create", "read", "update", "replace", "delete", "noop") then . else "unknown" end] |
+          group_by(.) | map({key: .[0], value: length}) | from_entries),
+        failed_resource_types: ([.[] | select(.type == "apply_errored") |
+          (.hook.resource.resource_type // "unknown") |
+          if IN("github_repository", "github_repository_ruleset", "github_issue_label", "terraform_data") then . else "unknown" end] |
+          group_by(.) | map({key: .[0], value: length}) | from_entries),
+        changes: ([.[] | select(.type == "change_summary" and (.changes | type) == "object" and .changes.operation == "apply") | .changes |
+          select((.add | count_field) and (.change | count_field) and (.remove | count_field)) |
+          {add, change, remove}] | last)
+      }
+    ' "$plan_dir/apply.log" 2>/dev/null)"; then
+      printf 'Apply diagnostics (exit %s): %s\n' "$code" "$summary"
+    else
+      printf '::warning::Apply diagnostic summary unavailable (exit %s); raw response withheld.\n' "$code"
     fi
+    [[ "$code" == 0 ]] || fail 'OpenTofu Apply failed; reconcile the pending state'
     echo 'PASS: saved Plan applied'
     ;;
   *) fail 'Unknown Apply stage' ;;

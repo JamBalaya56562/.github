@@ -46,8 +46,57 @@ jobs:
                 process.env.GITHUB_WORKFLOW_REF !== 'aletheia-works/.github/.github/workflows/dotgithub-terraform-apply.yml@refs/heads/main') {
               throw new Error('OIDC Apply requires the trusted dotgithub main entrypoint');
             }
+            const attempt = process.env.GITHUB_RUN_ATTEMPT;
+            if (!/^[1-9][0-9]*$/.test(attempt ?? '')) throw new Error('Invalid Apply attempt');
+            const rerun = attempt !== '1';
+            core.setOutput('rerun', String(rerun));
+            if (rerun) {
+              core.notice('Apply reruns are not supported; checking for a pending marker with read-only access. Inspect and reconcile any existing marker before starting a fresh Apply on current main.');
+            }
+
+      - name: Verify current main before minting tokens
+        id: freshness_before
+        if: steps.auth_guard.outputs.rerun == 'false'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { data } = await github.rest.git.getRef({ ...context.repo, ref: 'heads/main' });
+            const tip = data.object?.sha;
+            if (!/^[0-9a-f]{40}$/.test(tip ?? '')) throw new Error('Current main SHA unavailable');
+            if (tip === context.sha) return;
+            // Compare the full trees/entries of every Apply input. An
+            // unrelated main merge need not cancel this reviewed Apply.
+            const inputs = [
+              'infra/dotgithub',
+              '.github/workflows/dotgithub-terraform-apply.yml',
+              '.github/workflows/terraform-apply-oidc.yml',
+              '.github/scripts/opentofu-oidc-apply.sh',
+              '.github/scripts/opentofu-oidc-variables.cjs',
+            ];
+            const fingerprint = async sha => {
+              const { data: commit } = await github.rest.git.getCommit({ ...context.repo, commit_sha: sha });
+              const { data: tree } = await github.rest.git.getTree({ ...context.repo, tree_sha: commit.tree.sha, recursive: 'true' });
+              if (tree.truncated) throw new Error('Cannot verify a truncated Apply input tree');
+              return inputs.map(path => {
+                const entry = tree.tree.find(item => item.path === path);
+                const expectedType = path === 'infra/dotgithub' ? 'tree' : 'blob';
+                const allowedModes = expectedType === 'tree' ? ['040000'] : ['100644', '100755'];
+                if (!entry || entry.type !== expectedType || !allowedModes.includes(entry.mode) || !/^[0-9a-f]{40}$/.test(entry.sha ?? '')) {
+                  throw new Error('Cannot verify an Apply input tree entry');
+                }
+                return [entry.mode, entry.sha];
+              });
+            };
+            const original = await fingerprint(context.sha);
+            const current = await fingerprint(tip);
+            if (JSON.stringify(original) !== JSON.stringify(current)) {
+              core.setOutput('superseded', 'true');
+              throw new Error('Apply inputs changed on main. Check the latest Apply; if none exists, start a fresh run on current main after verifying state.');
+            }
+            core.notice('Main advanced, but all Apply inputs are unchanged.');
 
       - name: Checkout reviewed main
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -58,21 +107,10 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           CLIENT_ID: ${{ vars.BOT_CLIENT_ID }}
+          VARIABLES_ACCESS: ${{ steps.auth_guard.outputs.rerun == 'true' && 'read' || 'write' }}
         with:
           script: |
-            await require('./.github/scripts/opentofu-oidc-variables.cjs').mintVariablesToken({ core, env: process.env, fetch });
-
-      - name: Mint scoped provider token
-        id: app
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          client-id: ${{ vars.BOT_CLIENT_ID }}
-          owner: aletheia-works
-          repositories: .github
-          permission-administration: write
-          permission-actions: read
-          permission-issues: write
-          permission-contents: read
+            await require('./.github/scripts/opentofu-oidc-variables.cjs').mintVariablesToken({ core, env: process.env, fetch, access: process.env.VARIABLES_ACCESS });
 
       # An earlier apply may have mutated remote resources before its
       # encrypted state could be published. Refuse stale-state operations
@@ -96,6 +134,26 @@ jobs:
               return;
             }
             throw new Error(`${name} indicates an unresolved apply. Before editing the marker or pointer, disable and drain the module apply and backup callers; follow the Interrupted apply section of the module README. Reconcile the state and clear the marker only after owner verification.`);
+
+      - name: Refuse Apply rerun after pending check
+        if: steps.auth_guard.outputs.rerun == 'true'
+        working-directory: .
+        run: |
+          echo "::error::Apply reruns are not supported. No pending marker was found. Start a fresh Apply on current main."
+          exit 1
+
+      - name: Mint scoped provider token
+        id: app
+        if: steps.auth_guard.outputs.rerun == 'false'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          owner: aletheia-works
+          repositories: .github
+          permission-administration: write
+          permission-actions: read
+          permission-issues: write
+          permission-contents: read
 
       # A reusable caller must use a fresh run for apply after seed. Do
       # not proceed with stale state or replace an artifact from an earlier
@@ -182,6 +240,46 @@ jobs:
           TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}
           REQUIRE_NO_CHANGES: ${{ inputs.require_no_changes }}
         run: bash ../../.github/scripts/opentofu-oidc-apply.sh prepare
+
+      - name: Verify current main before marking Apply pending
+        id: freshness_after
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { data } = await github.rest.git.getRef({ ...context.repo, ref: 'heads/main' });
+            const tip = data.object?.sha;
+            if (!/^[0-9a-f]{40}$/.test(tip ?? '')) throw new Error('Current main SHA unavailable');
+            if (tip === context.sha) return;
+            // Compare the full trees/entries of every Apply input. An
+            // unrelated main merge need not cancel this reviewed Apply.
+            const inputs = [
+              'infra/dotgithub',
+              '.github/workflows/dotgithub-terraform-apply.yml',
+              '.github/workflows/terraform-apply-oidc.yml',
+              '.github/scripts/opentofu-oidc-apply.sh',
+              '.github/scripts/opentofu-oidc-variables.cjs',
+            ];
+            const fingerprint = async sha => {
+              const { data: commit } = await github.rest.git.getCommit({ ...context.repo, commit_sha: sha });
+              const { data: tree } = await github.rest.git.getTree({ ...context.repo, tree_sha: commit.tree.sha, recursive: 'true' });
+              if (tree.truncated) throw new Error('Cannot verify a truncated Apply input tree');
+              return inputs.map(path => {
+                const entry = tree.tree.find(item => item.path === path);
+                const expectedType = path === 'infra/dotgithub' ? 'tree' : 'blob';
+                const allowedModes = expectedType === 'tree' ? ['040000'] : ['100644', '100755'];
+                if (!entry || entry.type !== expectedType || !allowedModes.includes(entry.mode) || !/^[0-9a-f]{40}$/.test(entry.sha ?? '')) {
+                  throw new Error('Cannot verify an Apply input tree entry');
+                }
+                return [entry.mode, entry.sha];
+              });
+            };
+            const original = await fingerprint(context.sha);
+            const current = await fingerprint(tip);
+            if (JSON.stringify(original) !== JSON.stringify(current)) {
+              core.setOutput('superseded', 'true');
+              throw new Error('Apply inputs changed on main. Check the latest Apply; if none exists, start a fresh run on current main after verifying state.');
+            }
+            core.notice('Main advanced, but all Apply inputs are unchanged.');
 
       # Record that a mutation is about to start. This marker survives a
       # failed or cancelled upload/recording step, so the next run cannot
@@ -332,11 +430,14 @@ jobs:
       # issues from human-filed ones that happen to share the label.
       - name: Notify on failure
         if: >-
-          always() && steps.auth_guard.outcome == 'success' && (steps.apply.outcome == 'failure' ||
+          always() && steps.auth_guard.outcome == 'success' &&
+          ((steps.auth_guard.outputs.rerun == 'true' && steps.pending_guard.outcome != 'success') ||
+          (steps.auth_guard.outputs.rerun == 'false' &&
+          (steps.apply.outcome == 'failure' ||
           steps.apply.outcome == 'cancelled' ||
           steps.require_state.outcome == 'failure' ||
           (contains(fromJSON('["success", "failure", "cancelled"]'), steps.mark_pending.outcome) && steps.clear_pending.outcome != 'success') ||
-          (failure() && steps.artifact_guard.outputs.artifact_exists != 'true'))
+          (failure() && steps.artifact_guard.outputs.artifact_exists != 'true'))))
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           WORKING_DIRECTORY: infra/dotgithub
@@ -344,9 +445,12 @@ jobs:
           FAILURE_ISSUE_TYPE: Bug
           PENDING_VARIABLE: LATEST_APPLY_RUN_ID_DOTGITHUB
           PENDING_RUN_ID: ${{ steps.pending_guard.outputs.pending_run_id }}
+          RERUN_MARKER_UNVERIFIED: ${{ steps.auth_guard.outputs.rerun == 'true' && steps.pending_guard.outcome != 'success' && steps.pending_guard.outputs.pending_run_id == '' }}
           MARK_PENDING: ${{ steps.mark_pending.outcome }}
           APPLY_OUTCOME: ${{ steps.apply.outcome }}
           CLEAR_PENDING: ${{ steps.clear_pending.outcome }}
+          PREFLIGHT_FAILED: ${{ steps.freshness_before.outcome == 'failure' || steps.freshness_after.outcome == 'failure' }}
+          SUPERSEDED: ${{ steps.freshness_before.outputs.superseded == 'true' || steps.freshness_after.outputs.superseded == 'true' }}
         with:
           script: |
             const workingDir = process.env.WORKING_DIRECTORY;
@@ -356,11 +460,20 @@ jobs:
             const unresolved = blocked || (['success', 'failure', 'cancelled'].includes(process.env.MARK_PENDING) && process.env.CLEAR_PENDING !== 'success');
             const pendingRun = blocked ? process.env.PENDING_RUN_ID : String(context.runId);
             const summary = blocked ? 'Apply blocked before mutation by an earlier unresolved apply.' :
+              process.env.RERUN_MARKER_UNVERIFIED === 'true' ? 'Apply rerun could not verify the pending marker.' :
               process.env.APPLY_OUTCOME === 'success' ? 'Apply completed, but state publication or marker clearing did not finish.' :
+              process.env.SUPERSEDED === 'true' ? 'Apply did not start because its inputs changed on main.' :
+              process.env.PREFLIGHT_FAILED === 'true' ? 'Apply did not start because current main inputs could not be verified.' :
               process.env.APPLY_OUTCOME === 'skipped' ? 'Apply did not start.' : 'Apply failed or was interrupted.';
             const markerUnconfirmed = !blocked && ['failure', 'cancelled'].includes(process.env.MARK_PENDING);
             const clearanceUnconfirmed = !blocked && ['failure', 'cancelled'].includes(process.env.CLEAR_PENDING);
-            const recovery = !unresolved ? [] : markerUnconfirmed ? [
+            const recovery = !blocked && process.env.RERUN_MARKER_UNVERIFIED === 'true' ? [
+              '',
+              'The rerun did not start mutation, but an earlier attempt may have left unresolved state. Find out why the marker check did not complete: cancellation, checkout, token mint or Variables API failure. Verify the state pointer and pending marker before starting a fresh Apply on current main. If a marker exists, reconcile the run it names as described in the Interrupted apply section of the module README. Never clear an unverified marker.',
+            ] : !unresolved ? (process.env.PREFLIGHT_FAILED === 'true' ? [
+              '',
+              'No mutation started. Check whether current main has a successful Apply; if a run is missing or failed, verify the state pointer and pending marker, then start a fresh Apply on current main. Do not rerun this run or clear a marker without reconciliation.',
+            ] : []) : markerUnconfirmed ? [
               '',
               `The attempt to create repository variable \`${process.env.PENDING_VARIABLE}_PENDING_APPLY\` did not complete; apply did not start. Inspect run ${pendingRun}, including token permissions or API errors, and verify whether the marker exists. If it exists, reconcile it as described in the Interrupted apply section of the module README. Never clear an unverified marker.`,
             ] : clearanceUnconfirmed ? [
@@ -464,7 +577,8 @@ jobs:
             }
 
       - name: Remove private saved Plan
-        if: always()
+        if: always() && steps.checkout.outcome == 'success'
+        working-directory: .
         env:
           TEMP_DIR: ${{ runner.temp }}
         run: rm -rf -- "$TEMP_DIR/dotgithub-oidc-apply"
