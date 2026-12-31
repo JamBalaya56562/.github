@@ -5,7 +5,7 @@ on:
     paths:
       - '.github/labeler.yml'
       - '.github/scripts/opentofu-oidc-probe.sh'
-      - '.github/workflows/opentofu-oidc-probe.yml'
+      - '.github/workflows/opentofu.yml'
       - '.github/workflows/test-opentofu-oidc-probe.yml'
       - 'infra/dotgithub/.terraform.lock.hcl'
       - 'tests/opentofu-oidc-probe.test.sh'
@@ -14,7 +14,7 @@ on:
     paths:
       - '.github/labeler.yml'
       - '.github/scripts/opentofu-oidc-probe.sh'
-      - '.github/workflows/opentofu-oidc-probe.yml'
+      - '.github/workflows/opentofu.yml'
       - '.github/workflows/test-opentofu-oidc-probe.yml'
       - 'infra/dotgithub/.terraform.lock.hcl'
       - 'tests/opentofu-oidc-probe.test.sh'
