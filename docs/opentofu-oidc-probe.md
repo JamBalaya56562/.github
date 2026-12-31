@@ -6,22 +6,32 @@ downloads a production artifact, or publishes plan contents.
 
 ## Setup after merging
 
-Create a new private GitHub App belonging to Aletheia Works, installed
-only on this repository (`.github`). Disable webhooks. Grant it only:
+Use the existing private `aletheia-works-bot` GitHub App. Keep its current
+bot permissions. Before any expansion, retire its legacy private key and
+review the exact new grants. The isolated probe requests:
 
-- Organization Administration: read
+- Organization Administration: write (required even for the Actions event-policy GET)
 - Organization Members: read
 - Custom organization roles: read (not Custom repository roles)
-- Repository Administration: read
+- Repository Administration: write (required to read ruleset bypass actors)
+- Repository Actions: read
 - Metadata: read (automatic)
 
-Create a workload federation policy for this exact repository, workflow
-`.github/workflows/opentofu-oidc-probe.yml`, branch `main`, event
-`workflow_dispatch`. Store the app's non-secret client ID as
-`TOFU_OIDC_PROBE_CLIENT_ID` in the repository or the probe environment.
-No App private key or PAT is required. Use the protected
-`opentofu-oidc-probe` environment with main-only deployment branches
-and an owner reviewer. Dispatch the workflow on main.
+The installation token is restricted to `.github`. These write-level
+Administration permissions are needed for specific reads; the probe never
+calls a mutation endpoint or apply.
+
+Register one new workload federation policy for this exact repository,
+workflow `.github/workflows/opentofu.yml`, branch `main`, event
+`workflow_dispatch`. Use the existing non-secret `BOT_CLIENT_ID`
+organization variable. This entrypoint is intended to be retained for the
+future trusted infrastructure operations, not an additional experimental
+policy. The only operation currently available is the isolated probe.
+
+Before dispatch, configure the `opentofu-oidc-probe` environment with
+main-only deployment branches and an owner reviewer. Do not dispatch until
+the reviewed permissions and policy are in place. No App private key or
+PAT is required.
 
 - [GitHub App workload federation](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/workload-federation-in-github-apps)
 - [Deployment environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
@@ -40,17 +50,15 @@ This does not use the production state key.
 
 ## Limits and next step
 
-The Actions event-policy list GET API documents organization
-Administration **write** even for reads. An explicit integration
-permission denial is an expected limit; network, rate-limit and other
-failures are inconclusive and fail the probe. For the event-policy read,
-the probe logs a validated HTTP status when available and distinguishes
-retryable service, timeout and rate-limit failures from other 4xx
-responses that require configuration review.
-The individual ruleset GET
-does not expose bypass actors without write access. Selected repository
-settings may also be unavailable in the response. These limits are reported
-separately; a completed probe does not prove full read or apply support.
+The Actions event-policy list GET API requires organization
+Administration **write**, and reading ruleset bypass actors requires
+repository Administration write. An integration-permission denial,
+missing managed fields, network or rate-limit failure fails the probe.
+The probe only displays validated numeric HTTP status and fixed
+diagnostics. Workflow-run listing is also checked without printing its contents. Repository Variables permissions are documented for GitHub App installation tokens, but the currently pinned token-creation action has no corresponding input. State-pointer variable access requires a separate explicitly scoped verification using the supported API before any production migration.
+
+A completed probe establishes only the selected read capability and the
+three-resource isolated import plan, not production state or apply support.
 
 The probe does not test all managed resources, including organization
 memberships and role assignments, team memberships and team repository
@@ -63,8 +71,7 @@ either production module.
 
 Verify actual token capabilities and separately review any broader
 permissions and the exact production workflow trust policy before replacing
-the existing token. Do not grant write permissions just to make the probe
-pass. Keep the existing encrypted state and credentials unchanged.
+the existing token. Grant only the reviewed permissions required by the managed resources and their documented read APIs. Keep the existing encrypted state and credentials unchanged.
 
 ## Regression tests
 

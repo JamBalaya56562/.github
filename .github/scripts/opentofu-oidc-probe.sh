@@ -34,6 +34,7 @@ check 'organization Actions permissions' 'orgs/aletheia-works/actions/permission
 check 'organization default workflow permissions' 'orgs/aletheia-works/actions/permissions/workflow'
 check 'organization teams' 'orgs/aletheia-works/teams?per_page=1'
 check 'organization roles' 'orgs/aletheia-works/organization-roles'
+check 'repository Actions workflow runs' 'repos/aletheia-works/.github/actions/runs?per_page=1'
 
 # A public repository GET alone proves little: inspect managed fields
 # without printing their values. Missing privileged fields are explicitly
@@ -49,7 +50,7 @@ if jq -e '([.allow_merge_commit, .allow_squash_merge, .allow_rebase_merge,
   "$tmp/repo.json" >/dev/null 2>&1; then
   echo "PASS: selected managed repository settings are readable"
 else
-  echo "::warning::Repository settings response lacks selected managed fields; repository configuration read coverage is incomplete."
+  fail 'Repository settings response lacks selected managed fields; repository configuration read coverage is incomplete'
 fi
 
 # Test an individual repository-owned ruleset as well as the list.
@@ -73,13 +74,12 @@ if ! jq -e --argjson id "$ruleset_id" '(.id == $id) and (.name == "main")
 fi
 echo "PASS: managed main ruleset rules and conditions are readable"
 if ! jq -e '.bypass_actors | type == "array"' "$tmp/ruleset.json" >/dev/null 2>&1; then
-  echo "::warning::Ruleset bypass actors are not exposed; GitHub documents that field as requiring write access. Full ruleset read remains unverified."
+  fail 'Ruleset bypass actors are not exposed; full ruleset read remains unverified'
 fi
 
-# GET on Actions event policies is documented to require organization
-# Administration write. Only an explicit 403 integration-permission
-# denial is an expected limitation; outages, rate limits, and other
-# failures are inconclusive and must fail this experiment.
+# GET on Actions event policies requires organization Administration
+# write. Any denial, outage or rate limit fails this experiment. Distinct
+# messages separate integration permissions from transient problems.
 if gh api --method GET orgs/aletheia-works/actions/policies --include \
   > "$tmp/policies.response" 2> "$tmp/policies.error"; then
   echo "PASS: Actions event policies list read"
@@ -93,7 +93,7 @@ else
   if [ "$status" = 403 ] &&
     grep -Fiq 'Resource not accessible by integration' "$tmp/policies.response" "$tmp/policies.error" &&
     [ "$rate_limited" = false ]; then
-    echo "::warning::Actions event policies list returned an explicit integration-permission denial (HTTP 403). Full infrastructure read/apply remains unverified."
+    fail 'Actions event policies list returned an explicit integration-permission denial (HTTP 403); required read remains unverified'
   elif [[ "$status" =~ ^[1-5][0-9][0-9]$ ]]; then
     # Only the validated numeric status is safe to expose.
     if [ "$status" = 408 ] || [ "$status" = 429 ] || [[ "$status" == 5?? ]] || { [ "$status" = 403 ] && [ "$rate_limited" = true ]; }; then

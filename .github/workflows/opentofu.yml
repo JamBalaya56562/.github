@@ -1,10 +1,9 @@
-name: OpenTofu OIDC read-only probe
+name: OpenTofu
 
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   probe:
@@ -24,17 +23,21 @@ jobs:
         with:
           tofu_version: latest
           tofu_wrapper: false
-      - name: Mint restricted GitHub App token using OIDC
+      # GitHub requires write-level Administration even for the GET
+      # of Actions event policies and full repository ruleset details.
+      # This workflow only performs reads and an isolated import plan.
+      - name: Mint scoped GitHub App token using OIDC
         id: app
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          client-id: ${{ vars.TOFU_OIDC_PROBE_CLIENT_ID }}
+          client-id: ${{ vars.BOT_CLIENT_ID }}
           owner: aletheia-works
           repositories: .github
-          permission-organization-administration: read
+          permission-organization-administration: write
           permission-members: read
           permission-organization-custom-org-roles: read
-          permission-administration: read
+          permission-administration: write
+          permission-actions: read
       - name: Verify read-only GitHub API and OpenTofu import plan
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}

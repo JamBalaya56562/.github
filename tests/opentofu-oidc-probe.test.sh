@@ -10,7 +10,13 @@ mkdir -p "$tmp/bin"
 export PATH="$tmp/bin:$PATH"
 export GH_TOKEN=synthetic-probe-token GITHUB_TOKEN=synthetic-probe-token
 export FIXTURE_TRACE="$tmp/trace"
-grep -Fq 'permission-organization-custom-org-roles: read' .github/workflows/opentofu-oidc-probe.yml
+grep -Fq 'permission-organization-custom-org-roles: read' .github/workflows/opentofu.yml
+# shellcheck disable=SC2016 # GitHub expression is literal.
+grep -Fq 'client-id: ${{ vars.BOT_CLIENT_ID }}' .github/workflows/opentofu.yml
+grep -Fq 'permission-organization-administration: write' .github/workflows/opentofu.yml
+grep -Fq 'permission-administration: write' .github/workflows/opentofu.yml
+grep -Fq 'permission-actions: read' .github/workflows/opentofu.yml
+if grep -Eq 'private-key:|TF_TOKEN_GITHUB|TF_STATE_PASSPHRASE|tofu apply' .github/workflows/opentofu.yml; then exit 1; fi
 
 # Parse YAML with Mike Farah yq v4; compare literal strings using jq.
 # Optional iteration accommodates other valid labeler rule types.
@@ -52,7 +58,7 @@ case "$endpoint" in
   installation/repositories)
     [ "$#" = 3 ] && [ "$1" = --paginate ] && [ "$2" = --jq ] &&
       [ "$3" = '.repositories[].full_name' ] || exit 98 ;;
-  orgs/aletheia-works/actions/permissions|orgs/aletheia-works/actions/permissions/workflow|'orgs/aletheia-works/teams?per_page=1'|orgs/aletheia-works/organization-roles)
+  orgs/aletheia-works/actions/permissions|orgs/aletheia-works/actions/permissions/workflow|'orgs/aletheia-works/teams?per_page=1'|orgs/aletheia-works/organization-roles|'repos/aletheia-works/.github/actions/runs?per_page=1')
     [ "$#" = 1 ] && [ "$1" = --silent ] || exit 98 ;;
   'repos/aletheia-works/.github/rulesets?includes_parents=false')
     [ "$#" = 2 ] && [ "$1" = --paginate ] && [ "$2" = --slurp ] || exit 98 ;;
@@ -71,6 +77,8 @@ case "$endpoint" in
   orgs/aletheia-works/actions/permissions|orgs/aletheia-works/actions/permissions/workflow|'orgs/aletheia-works/teams?per_page=1') ;;
   orgs/aletheia-works/organization-roles)
     if [ "$CASE" = roles ]; then echo 'PRIVATE-FIXTURE missing role permission' >&2; exit 1; fi ;;
+  'repos/aletheia-works/.github/actions/runs?per_page=1')
+    if [ "$CASE" = runs ]; then echo 'PRIVATE-FIXTURE actions denied' >&2; exit 1; fi ;;
   repos/aletheia-works/.github)
     if [ "$CASE" = repo_fields ]; then
       printf '%s\n' '{"name":"PRIVATE-FIXTURE"}'
@@ -160,19 +168,11 @@ run_case() {
   if [ "$expected_status" = 0 ]; then
     grep -Fq 'tofu:plan' "$FIXTURE_TRACE"
     grep -Fq 'Full infrastructure permissions and apply remain unverified.' "$tmp/out"
-    case "$fixture" in
-      repo_fields|no_bypass|denied|denied_stderr)
-        if [ "$(grep -Fc '::warning::' "$tmp/out")" != 1 ]; then
-          echo "FAIL fixture=$fixture expected exactly one warning"
-          cat "$tmp/out"
-          exit 1
-        fi ;;
-      *)
-        if grep -Eq '::warning::|::error::' "$tmp/out"; then
-          echo "FAIL fixture=$fixture unexpectedly reported incomplete coverage"
-          exit 1
-        fi ;;
-    esac
+    if grep -Eq '::warning::|::error::' "$tmp/out"; then
+      echo "FAIL fixture=$fixture unexpectedly reported incomplete coverage"
+      cat "$tmp/out"
+      exit 1
+    fi
   fi
   echo "PASS: fixture $fixture"
 }
@@ -181,14 +181,15 @@ run_case success 0 'PASS: OpenTofu import-only plan (3 imports, 0 changes), no s
 run_case install_error 1 'Could not verify installation repository scope'
 run_case scope 1 'Unexpected installation repository scope'
 run_case roles 1 'Could not read organization roles'
-run_case repo_fields 0 'repository configuration read coverage is incomplete'
+run_case runs 1 'Could not read repository Actions workflow runs'
+run_case repo_fields 1 'repository configuration read coverage is incomplete'
 run_case ruleset_fields 1 'Managed main ruleset response has unexpected fields'
-run_case no_bypass 0 'Ruleset bypass actors are not exposed'
-run_case denied 0 'explicit integration-permission denial (HTTP 403)'
+run_case no_bypass 1 'Ruleset bypass actors are not exposed'
+run_case denied 1 'explicit integration-permission denial (HTTP 403)'
 run_case exhausted 1 'HTTP 403); retry after service recovery or rate-limit reset'
 run_case rate_limited 1 'HTTP 403); retry after service recovery or rate-limit reset'
 run_case secondary_stderr 1 'HTTP 403); retry after service recovery or rate-limit reset'
-run_case denied_stderr 0 'explicit integration-permission denial (HTTP 403)'
+run_case denied_stderr 1 'explicit integration-permission denial (HTTP 403)'
 run_case wrong_status_denial 1 'HTTP 404); review endpoint availability, authentication and permission configuration'
 run_case request_timeout 1 'HTTP 408); retry after service recovery or rate-limit reset'
 run_case interrupted_response 1 'HTTP 200); investigate the unexpected response'
