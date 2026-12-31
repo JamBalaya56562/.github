@@ -62,19 +62,20 @@ test('seed rejects mismatched local module state targets but preserves reusable 
   const check = (env, ctx = local) => stepScript(seed, step)({}, ctx, {}, { env });
   const org = { MODULE_DIR: 'infra/github-org', STATE_ARTIFACT_NAME: 'terraform-state', STATE_RUN_ID_VARIABLE: 'LATEST_APPLY_RUN_ID' };
   const dotgithub = { MODULE_DIR: 'infra/dotgithub', STATE_ARTIFACT_NAME: 'terraform-state-dotgithub', STATE_RUN_ID_VARIABLE: 'LATEST_APPLY_RUN_ID_DOTGITHUB' };
-  const orgCaller = workflow('org-terraform-apply');
-  assert.ok(orgCaller.includes(`working_directory: ${org.MODULE_DIR}`));
-  for (const [key, value] of [['state_artifact_name', org.STATE_ARTIFACT_NAME], ['state_run_id_variable', org.STATE_RUN_ID_VARIABLE]]) {
-    const explicit = orgCaller.match(new RegExp(`^      ${key}: (.+)$`, 'm'));
-    if (explicit) assert.equal(explicit[1], value);
-    else assert.ok(apply.includes(`        default: ${value}`));
-  }
-  const dotgithubCaller = workflow('dotgithub-terraform-apply');
-  assert.match(dotgithubCaller, /uses: \.\/\.github\/workflows\/terraform-apply-oidc\.yml/);
   const localApply = workflow('terraform-apply-oidc');
-  assert.ok(localApply.includes(`working-directory: ${dotgithub.MODULE_DIR}`));
-  assert.ok(localApply.includes(`STATE_ARTIFACT_NAME: ${dotgithub.STATE_ARTIFACT_NAME}`));
-  assert.ok(localApply.includes(`STATE_RUN_ID_VARIABLE: ${dotgithub.STATE_RUN_ID_VARIABLE}`));
+  const orgCaller = workflow('org-terraform-apply');
+  const dotgithubCaller = workflow('dotgithub-terraform-apply');
+  for (const caller of [orgCaller, dotgithubCaller]) assert.ok(caller.includes('uses: ./.github/workflows/terraform-apply-oidc.yml'));
+  assert.ok(orgCaller.includes('module: github-org'));
+  assert.match(localApply, /STATE_ARTIFACT_NAME: \$\{\{ steps\.auth_guard\.outputs\.artifact \}\}/);
+  assert.match(localApply, /STATE_RUN_ID_VARIABLE: \$\{\{ steps\.auth_guard\.outputs\.pointer \}\}/);
+  for (const [module, target, caller] of [['dotgithub', dotgithub, 'dotgithub'], ['github-org', org, 'org']]) {
+    const outputs = {};
+    await stepScript(localApply, 'Validate Apply authentication')({}, { ...local, ref: 'refs/heads/main', eventName: 'push' }, { setOutput: (k,v) => outputs[k]=v }, { env: { APPLY_MODULE: module, GITHUB_RUN_ATTEMPT: '1', GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/' + caller + '-terraform-apply.yml@refs/heads/main' } });
+    assert.equal(outputs.module_dir, target.MODULE_DIR);
+    assert.equal(outputs.artifact, target.STATE_ARTIFACT_NAME);
+    assert.equal(outputs.pointer, target.STATE_RUN_ID_VARIABLE);
+  }
   await check(org);
   await check(dotgithub);
   for (const env of [
@@ -329,7 +330,9 @@ test('workflow ordering and state-publication gates fail closed', () => {
   assert.match(lost, /PENDING_APPLY: \$\{\{ steps\.pending_guard\.outputs\.pending \}\}/);
   assert.match(lost, /if \[ "\$PENDING_APPLY" = true \]; then[\s\S]*?Reconcile the marker first[\s\S]*?exit 1\n +fi/);
   assert.match(apply, /contains\(fromJSON\('\["success", "failure", "cancelled"\]'\), steps\.mark_pending\.outcome\) && steps\.clear_pending\.outcome != 'success'/);
-  assert.equal((workflow('test-state-workflows').match(/terraform-plan\.yml/g) || []).length, 2);
+  for (const name of ['terraform-plan', 'org-terraform-plan', 'dotgithub-terraform-plan']) {
+    assert.equal(workflow('test-state-workflows').split('".github/workflows/' + name + '.yml"').length - 1, 2);
+  }
   assert.match(apply, /steps\.artifact_guard\.outputs\.artifact_exists != 'true'/);
 
   for (const yaml of [seed, apply, backup]) {
@@ -530,58 +533,67 @@ test('dotgithub caller enables normal OIDC Apply only on trusted main', () => {
 });
 
 
-test('dotgithub Plan covers every automatic Apply trigger', () => {
+test('both PR Plans cover every automatic Apply trigger', () => {
   const paths = yaml => [...yaml.matchAll(/^      - '([^']+)'$/gm)].map(m => m[1]);
-  const caller = workflow('dotgithub-terraform-apply');
-  const planCaller = workflow('dotgithub-terraform-plan');
-  for (const path of paths(caller)) {
-    if (path !== 'main') assert.ok(paths(planCaller).includes(path), path);
+  for (const module of ['dotgithub', 'org']) {
+    const caller = workflow(module + '-terraform-apply');
+    const planCaller = workflow(module + '-terraform-plan');
+    for (const path of paths(caller)) {
+      if (path !== 'main') assert.ok(paths(planCaller).includes(path), path);
+    }
   }
 });
 
 test('OIDC Apply verifies all effective inputs despite unrelated main advancement', async () => {
   const ctx = { ...context, repo: { owner: 'aletheia-works', repo: '.github' }, sha: 'a'.repeat(40) };
   const tip = 'b'.repeat(40);
-  const paths = [...workflow('dotgithub-terraform-apply').matchAll(/^      - '([^']+)'$/gm)]
-    .map(m => m[1]).filter(path => path !== 'main').map(path => path.replace(/\/\*\*$/, ''));
-  const entries = paths.map(path => ({
-    path, type: path === 'infra/dotgithub' ? 'tree' : 'blob',
-    mode: path === 'infra/dotgithub' ? '040000' : '100644', sha: 'c'.repeat(40),
-  }));
-  const names = ['Verify current main before minting tokens', 'Verify current main before marking Apply pending'];
-  for (const name of names) {
-    const outputs = {};
-    const check = (git, core = { setOutput: (k, v) => outputs[k] = v, notice() {} }) =>
-      stepScript(oidcApply, name)({ rest: { git } }, ctx, core, {});
-    await check({ getRef: async params => {
-      assert.deepEqual(params, { ...ctx.repo, ref: 'heads/main' });
-      return { data: { object: { sha: ctx.sha } } };
-    }});
-    const git = current => ({
-      getRef: async () => ({ data: { object: { sha: tip } } }),
-      getCommit: async ({ commit_sha }) => ({ data: { tree: { sha: commit_sha } } }),
-      getTree: async ({ tree_sha, recursive }) => {
-        assert.equal(recursive, 'true');
-        return { data: { tree: tree_sha === ctx.sha ? entries : current, truncated: false } };
-      },
-    });
-    await check(git([...entries, { path: 'unrelated.md', type: 'blob', sha: tip, mode: '100644' }]));
-    for (const path of paths) {
-      await assert.rejects(() => check(git(entries.map(e => e.path === path ? { ...e, sha: tip } : e))), /inputs changed on main/);
-      assert.equal(outputs.superseded, 'true');
+  for (const [module, caller] of [['dotgithub', 'dotgithub'], ['github-org', 'org']]) {
+    const dir = 'infra/' + module;
+    const callerPath = '.github/workflows/' + caller + '-terraform-apply.yml';
+    const paths = [...workflow(caller + '-terraform-apply').matchAll(/^      - '([^']+)'$/gm)]
+      .map(m => m[1]).filter(path => path !== 'main').map(path => path.replace(/\/\*\*$/, ''));
+    const entries = paths.map(path => ({
+      path, type: path === dir ? 'tree' : 'blob',
+      mode: path === dir ? '040000' : '100644', sha: 'c'.repeat(40),
+    }));
+    const names = ['Verify current main before minting tokens', 'Verify current main before marking Apply pending'];
+    for (const name of names) {
+      const block = stepBlock(oidcApply, name);
+      assert.match(block, /MODULE_DIR: \$\{\{ steps\.auth_guard\.outputs\.module_dir \}\}/);
+      assert.match(block, /CALLER_PATH: \$\{\{ steps\.auth_guard\.outputs\.caller_path \}\}/);
+      const outputs = {};
+      const check = (git, core = { setOutput: (k, v) => outputs[k] = v, notice() {} }) =>
+        stepScript(oidcApply, name)({ rest: { git } }, ctx, core, { env: { MODULE_DIR: dir, CALLER_PATH: callerPath } });
+      await check({ getRef: async params => {
+        assert.deepEqual(params, { ...ctx.repo, ref: 'heads/main' });
+        return { data: { object: { sha: ctx.sha } } };
+      }});
+      const git = current => ({
+        getRef: async () => ({ data: { object: { sha: tip } } }),
+        getCommit: async ({ commit_sha }) => ({ data: { tree: { sha: commit_sha } } }),
+        getTree: async ({ tree_sha, recursive }) => {
+          assert.equal(recursive, 'true');
+          return { data: { tree: tree_sha === ctx.sha ? entries : current, truncated: false } };
+        },
+      });
+      await check(git([...entries, { path: 'unrelated.md', type: 'blob', sha: tip, mode: '100644' }]));
+      for (const path of paths) {
+        await assert.rejects(() => check(git(entries.map(e => e.path === path ? { ...e, sha: tip } : e))), /inputs changed on main/);
+        assert.equal(outputs.superseded, 'true');
+      }
+      await assert.rejects(() => check(git(entries.map(e => e.path === paths[1] ? { ...e, mode: '100755' } : e))), /inputs changed/);
+      await assert.rejects(() => check(git(entries.slice(1))), /tree entry/);
+      await assert.rejects(() => check(git(entries.map(e => e.path === paths[1] ? { ...e, mode: '120000' } : e))), /tree entry/);
+      await assert.rejects(() => check({ ...git(entries), getTree: async () => ({ data: { truncated: true } }) }), /truncated/);
+      await assert.rejects(() => check({ ...git(entries), getRef: async () => ({ data: {} }) }), /SHA unavailable/);
+      await assert.rejects(() => check({ ...git(entries), getCommit: failApi(503) }), /503/);
+      await assert.rejects(() => check({ getRef: failApi(503) }), /503/);
     }
-    await assert.rejects(() => check(git(entries.map(e => e.path === paths[1] ? { ...e, mode: '100755' } : e))), /inputs changed/);
-    await assert.rejects(() => check(git(entries.slice(1))), /tree entry/);
-    await assert.rejects(() => check(git(entries.map(e => e.path === paths[1] ? { ...e, mode: '120000' } : e))), /tree entry/);
-    await assert.rejects(() => check({ ...git(entries), getTree: async () => ({ data: { truncated: true } }) }), /truncated/);
-    await assert.rejects(() => check({ ...git(entries), getRef: async () => ({ data: {} }) }), /SHA unavailable/);
-    await assert.rejects(() => check({ ...git(entries), getCommit: failApi(503) }), /503/);
-    await assert.rejects(() => check({ getRef: failApi(503) }), /503/);
+    assert.equal(stepScript(oidcApply, names[0]).toString(), stepScript(oidcApply, names[1]).toString());
+    assert.ok(oidcApply.indexOf('      - name: ' + names[0]) < oidcApply.indexOf('      - name: Mint scoped Variables token'));
+    assert.ok(oidcApply.indexOf('      - name: Prepare saved Plan') < oidcApply.indexOf('      - name: ' + names[1]));
+    assert.ok(oidcApply.indexOf('      - name: ' + names[1]) < oidcApply.indexOf('      - name: Mark apply pending'));
   }
-  assert.equal(stepScript(oidcApply, names[0]).toString(), stepScript(oidcApply, names[1]).toString());
-  assert.ok(oidcApply.indexOf('      - name: ' + names[0]) < oidcApply.indexOf('      - name: Mint scoped Variables token'));
-  assert.ok(oidcApply.indexOf('      - name: Prepare saved Plan') < oidcApply.indexOf('      - name: ' + names[1]));
-  assert.ok(oidcApply.indexOf('      - name: ' + names[1]) < oidcApply.indexOf('      - name: Mark apply pending'));
 });
 
 test('OIDC Apply failure notification distinguishes superseded preflight from pending recovery', async () => {
@@ -614,7 +626,7 @@ test('OIDC Apply authenticates only from its exact trusted main caller', async (
     ref: 'refs/heads/main',
     eventName: 'push',
   };
-  const env = { GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/dotgithub-terraform-apply.yml@refs/heads/main', GITHUB_RUN_ATTEMPT: '1' };
+  const env = { APPLY_MODULE: 'dotgithub', GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/dotgithub-terraform-apply.yml@refs/heads/main', GITHUB_RUN_ATTEMPT: '1' };
   const outputs = {};
   const core = { setOutput: (k, v) => outputs[k] = v, notice() {} };
   const check = (ctx, e = env) => stepScript(oidcApply, step)({}, ctx, core, { env: e });
@@ -632,8 +644,15 @@ test('OIDC Apply authenticates only from its exact trusted main caller', async (
     { ...trusted, ref: 'refs/heads/feature' },
     { ...trusted, eventName: 'pull_request_target' },
     { ...trusted, eventName: 'workflow_run' },
-  ]) await assert.rejects(() => check(ctx), /trusted dotgithub main entrypoint/);
-  await assert.rejects(() => check(trusted, { ...env, GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/org-terraform-apply.yml@refs/heads/main' }), /trusted dotgithub main entrypoint/);
+  ]) await assert.rejects(() => check(ctx), /trusted main entrypoint/);
+  await assert.rejects(() => check(trusted, { ...env, GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/org-terraform-apply.yml@refs/heads/main' }), /trusted main entrypoint/);
+  const orgEnv = { ...env, APPLY_MODULE: 'github-org', GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/org-terraform-apply.yml@refs/heads/main' };
+  await check(trusted, orgEnv);
+  assert.equal(outputs.pointer, 'LATEST_APPLY_RUN_ID');
+  assert.equal(outputs.artifact, 'terraform-state');
+  assert.equal(outputs.module_dir, 'infra/github-org');
+  await assert.rejects(() => check(trusted, { ...orgEnv, GITHUB_WORKFLOW_REF: env.GITHUB_WORKFLOW_REF }), /trusted main entrypoint/);
+  for (const module of ['unknown', '__proto__', 'constructor', '../dotgithub']) await assert.rejects(() => check(trusted, { ...env, APPLY_MODULE: module }), /Unknown Apply module/);
   assert.ok(oidcApply.indexOf('      - name: ' + step) < oidcApply.indexOf('      - name: Mint scoped Variables token'));
 });
 
@@ -686,7 +705,7 @@ test('OIDC reruns read the pending marker but cannot mint provider credentials o
 });
 
 test('OIDC Apply keeps the state writer contract and separate scoped tokens', () => {
-  assert.match(oidcApply, /group: terraform-state-dotgithub\n  cancel-in-progress: false/);
+  assert.match(oidcApply, /group: \$\{\{ inputs\.module == 'github-org' && 'terraform-state' \|\| 'terraform-state-dotgithub' \}\}\n  cancel-in-progress: false/);
   assert.match(oidcApply, /environment: production/);
   assert.match(oidcApply, /permissions:\n      contents: read\n      actions: write\n      issues: write\n      id-token: write/);
   assert.match(oidcApply, /workflow_call:/);
@@ -703,12 +722,20 @@ test('OIDC Apply keeps the state writer contract and separate scoped tokens', ()
     assert.match(stepBlock(oidcApply, step), /github-token: \$\{\{ steps\.oidc\.outputs\.token \}\}/);
   }
   for (const step of ['Prepare saved Plan', 'Tofu Apply']) {
-    assert.match(stepBlock(oidcApply, step), /GH_TOKEN: \$\{\{ steps\.app\.outputs\.token \}\}/);
+    assert.match(stepBlock(oidcApply, step), /GH_TOKEN: \$\{\{ steps\.app\.outputs\.token \|\| steps\.org_app\.outputs\.token \}\}/);
     assert.match(stepBlock(oidcApply, step), /TF_STATE_PASSPHRASE: \$\{\{ secrets\.TF_STATE_PASSPHRASE \}\}/);
   }
   assert.equal((oidcApply.match(/secrets\.TF_STATE_PASSPHRASE/g) || []).length, 2);
-  assert.match(stepBlock(oidcApply, 'Upload state artifact'), /name: terraform-state-dotgithub\n          path: infra\/dotgithub\/terraform\.tfstate/);
+  assert.match(stepBlock(oidcApply, 'Upload state artifact'), /name: \$\{\{ steps\.auth_guard\.outputs\.artifact \}\}\n          path: \$\{\{ steps\.auth_guard\.outputs\.module_dir \}\}\/terraform\.tfstate/);
   assert.match(stepBlock(oidcApply, 'Upload state artifact'), /overwrite: false/);
+  const orgToken = stepBlock(oidcApply, 'Mint scoped organization provider token');
+  assert.match(orgToken, /if: steps\.auth_guard\.outputs\.rerun == 'false' && inputs\.module == 'github-org'/);
+  assert.match(orgToken, /repositories: \.github,coi-serviceworker,formicarium,paludarium,vivarium/);
+  assert.match(orgToken, /permission-members: write/);
+  assert.doesNotMatch(orgToken, /permission-organization-custom-org-roles: write|permission-issues: write|permission-contents: write/);
+  const caller = workflow('org-terraform-apply');
+  assert.match(caller, /module: github-org\n      require_no_changes: true/);
+  assert.doesNotMatch(caller, /TF_TOKEN_GITHUB|private-key:|pull_request_target:/);
   assert.match(stepBlock(oidcApply, 'Revoke scoped Variables token'), /always\(\)/);
 });
 
@@ -747,4 +774,29 @@ test('OIDC Apply retries token revocation and preserves backup eligibility only 
   assert.equal(calls, 3);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /expires automatically/);
+});
+
+test('organization scope guard rejects out-of-scope effective variables and old/new grants', () => {
+  const script = readFileSync(join(__dirname, '..', '.github', 'scripts', 'opentofu-oidc-apply.sh'), 'utf8');
+  const filter = script.match(/jq -e --arg scope "\$expected_scope" '([\s\S]*?)'/)?.[1];
+  assert.ok(filter);
+  const scope = 'aletheia-works/.github\naletheia-works/vivarium';
+  const plan = (repos, resource_changes = []) => ({ variables: { maintainer_repositories: { value: repos } }, resource_changes });
+  const grant = (before, after, unknown = false) => ({ type: 'github_team_repository', change: { before, after, after_unknown: { repository: unknown } } });
+  const samples = [
+    [plan(['.github', 'vivarium'], [grant({ repository: '.github' }, { repository: '.github' })]), true],
+    [plan(['.github'], [grant({ repository: 'vivarium' }, null)]), true],
+    [plan(['outside']), false],
+    [plan(['.github'], [grant({ repository: 'outside' }, null)]), false],
+    [plan(['.github'], [grant(null, { repository: 'outside' })]), false],
+    [plan(['.github'], [grant(null, {}, true)]), false],
+    [plan(['.github'], [grant(null, { repository: '.github' }, true)]), false],
+    [plan(null), false],
+    [{}, false],
+  ];
+  for (const [input, expected] of samples) {
+    const result = spawnSync('jq', ['-e', '--arg', 'scope', scope, filter], { input: JSON.stringify(input), encoding: 'utf8' });
+    assert.ifError(result.error);
+    assert.equal(result.status === 0, expected, JSON.stringify(input));
+  }
 });

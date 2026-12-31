@@ -17,6 +17,10 @@ on:
       - 'infra/github-org/**'
       - '.github/workflows/terraform-plan.yml'
       - '.github/workflows/org-terraform-plan.yml'
+      - '.github/workflows/org-terraform-apply.yml'
+      - '.github/workflows/terraform-apply-oidc.yml'
+      - '.github/scripts/opentofu-oidc-apply.sh'
+      - '.github/scripts/opentofu-oidc-variables.cjs'
 
 permissions:
   contents: read

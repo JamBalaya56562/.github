@@ -142,7 +142,7 @@ resource "github_repository_ruleset" "main" {
 #
 # The label taxonomy is vivarium's (see vivarium/infra/github/main.tf):
 # `type:` from the Conventional Commits type in the PR title, `scope:`
-# from the paths a PR touches, and the labels terraform-apply.yml files
+# from the paths a PR touches, and the labels terraform-apply-oidc.yml files
 # its failure issue with. Colours and descriptions match vivarium's so a
 # label means the same thing in both repositories.
 

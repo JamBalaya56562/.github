@@ -199,23 +199,32 @@ until the production Plan and Apply trust boundaries are migrated.
 
 ## Dotgithub Apply migration
 
-The local-only `terraform-apply-oidc.yml` reusable is used by the dotgithub
-production caller. It accepts only the existing dotgithub Apply
-caller on main, with a push or manual dispatch. It shares the existing
-dotgithub state concurrency group and recovery freeze.
+The local-only `terraform-apply-oidc.yml` reusable accepts only the
+dotgithub and organization Apply callers on main, with a push or manual
+dispatch. Each uses its own existing state concurrency group and
+recovery freeze.
 
-The caller must have its own exact main federation policy and retain the
-`production` environment. The provider token has explicit repository-only
-permissions; the separate Variables write token manages the pending marker
-and state pointer. Neither token uses a PAT.
+Each caller must have its own exact main federation policy and retain the
+`production` environment. The dotgithub provider token has explicit
+repository-only permissions. The organization provider token additionally
+has organization Administration write, Members write and custom
+organization roles read permissions; these organization grants are not
+limited by the five-repository token scope. Each caller uses a separate
+Variables write token to manage its own pending marker and state pointer.
+Neither token uses a PAT.
 
 The initial no-change Apply was verified on December 31, 2026:
 [Apply run](https://github.com/aletheia-works/.github/actions/runs/52947207157)
 and its [automatic backup](https://github.com/aletheia-works/.github/actions/runs/52947537096)
 both succeeded, with identical encrypted state bytes. The dotgithub caller
 now uses `require_no_changes: false` for reviewed configuration changes
-on main. The reusable keeps the default of true for future migration
-pilots. The workflow applies the exact encrypted saved Plan, with state
+on main. The first normal-mode [Apply](https://github.com/aletheia-works/.github/actions/runs/52979878990)
+and its [automatic backup](https://github.com/aletheia-works/.github/actions/runs/52980211171)
+succeeded with no changes and matching encrypted state bytes.
+The reusable also supports the organization module with a fixed caller,
+state target and five-repository scope. The organization caller retains
+the no-change gate for its initial proof. The workflow applies the exact
+encrypted saved Plan, with state
 pointer and pending-marker guards unchanged.
 
 The workflow retains encrypted partial state and the pending marker when an
@@ -233,7 +242,8 @@ marker with a read-only token and report unresolved or unverifiable
 recovery; they cannot apply changes. Use a fresh current-main run after
 verifying state.
 Apply trigger paths are covered by the PR Plan.
-The recovery docs and legacy workflows for other modules remain unchanged.
+Legacy consumer workflows remain unchanged. The local module recovery
+procedures are documented in their respective READMEs.
 
 The provider scope is checked during Plan, before the pending marker is
 created. Token revocation is retried; if the Variables token cannot be
