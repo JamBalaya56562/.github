@@ -122,40 +122,35 @@ cleanup; inspect only the named disposable variable and compare its value with
 the non-secret ownership marker logged before creation before any manual
 removal. The token expires automatically.
 
-## Manual state backup pilot
+## Organization state backup
 
-After the isolated Variables probe succeeds, register a separate policy
-for the existing Org Terraform State Backup workflow:
-`.github/workflows/org-terraform-state-backup.yml`, branch `main`,
-event `workflow_dispatch`. Its optional `use_oidc` input selects the
-local OIDC-only job instead of the legacy PAT job. The default and
-scheduled paths are unchanged. Post-apply backup uses the legacy PAT
-only after a successful push or manually dispatched Apply on the
-main branch of this repository.
+The existing Org Terraform State Backup workflow renews the recorded
+encrypted state using OIDC, without a PAT. Its federation policy must
+match `.github/workflows/org-terraform-state-backup.yml` in this
+repository, branch `main`, and only `schedule`, `workflow_dispatch`
+and `workflow_run`. Add the two automatic events to the existing
+manual-only policy **before merging** the automatic migration.
 
-This is a real state backup operation, not a read-only experiment.
-Run only after reviewing the current recorded organization state.
-The OIDC job uses the same module concurrency, encrypted artifact
-validation, 90-day renewal and pointer re-check as the existing
-PAT job. The automatic repository token copies the encrypted
-artifact; a short-lived App token restricted to `.github` Variables
-write reads and advances the pointer. It does not decrypt state or
-run OpenTofu, and leaves the pending apply marker unchanged.
-The App token is revoked at the end of the job.
+The weekly and manually dispatched backups run on main. The post-apply
+backup runs only after a successful push or manually dispatched Apply
+on main from this repository and the exact organization Apply workflow.
+The reusable job independently verifies that provenance before minting
+a token. The event payload is not used as the state source: the live
+repository pointer remains authoritative.
 
-Both authentication modes are triggered by the same existing caller
-and use the same concurrency group. Disabling and draining that
-caller during recovery therefore stops both modes. Follow the module's
-existing recovery instructions before any manual pointer edits.
+The backup uses the same module concurrency, encrypted artifact
+validation, 90-day renewal and pointer re-check as the former PAT job.
+The automatic repository token copies the encrypted artifact; a
+short-lived App token restricted to `.github` Variables write reads
+and advances the pointer. It does not decrypt state or run OpenTofu,
+and leaves the pending apply marker unchanged. The App token is
+revoked at the end of the job.
 
-The OIDC job rejects other entrypoints, events, branches and state
-targets. It cannot receive a legacy PAT. The released reusable
-backup workflow retains its existing permission cap and interface;
-the local OIDC path requests only its explicitly required permissions.
+Disabling and draining the same existing caller during recovery stops
+all backup modes. Follow the module's existing recovery instructions
+before any manual pointer edits.
 
-Before dispatching, check that the current artifact exists and avoid
-manual pointer edits while any apply or backup is queued or running.
-Verify the newly uploaded encrypted artifact and pointer after the
-run. Do not delete the previous artifact or the existing PAT during
-this pilot. The dotgithub and other callers remain on their existing
-path until the organization backup is verified.
+The released PAT reusable workflow retains its original permission
+cap and interface for dotgithub and other callers that have not yet
+migrated. The organization backup has no PAT fallback; retain the
+existing PAT until its remaining consumers are verified and migrated.
