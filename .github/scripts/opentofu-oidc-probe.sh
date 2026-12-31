@@ -20,7 +20,7 @@ check() {
   fi
 }
 
-# Confirm that the GitHub App token is restricted to this repo.
+# Confirm that repository access is restricted to this repo.
 if ! gh api --method GET installation/repositories --paginate \
   --jq '.repositories[].full_name' > "$tmp/repos" 2>/dev/null; then
   fail 'Could not verify installation repository scope'
@@ -114,7 +114,7 @@ if ! org="$(gh api --method GET orgs/aletheia-works 2>/dev/null)"; then
   fail 'Could not read organization settings'
 fi
 if ! jq -e '(.billing_email | type == "string" and length > 0) and (.default_repository_permission | type == "string") and (.id | type == "number")' >/dev/null 2>&1 <<< "$org"; then
-  fail 'The read-only token cannot access all required organization settings; do not migrate existing credentials'
+  fail 'The probe token cannot access all required organization settings; do not migrate existing credentials'
 fi
 TF_VAR_billing_email="$(jq -r '.billing_email' <<< "$org")"
 TF_VAR_org_id="$(jq -r '.id | tostring' <<< "$org")"

@@ -151,6 +151,8 @@ esac
 EOF
 chmod +x "$tmp/bin/gh" "$tmp/bin/tofu"
 
+case_count=0
+
 run_case() {
   local fixture="$1" expected_status="$2" expected_message="$3"
   local result=0
@@ -174,6 +176,7 @@ run_case() {
       exit 1
     fi
   fi
+  case_count=$((case_count + 1))
   echo "PASS: fixture $fixture"
 }
 
@@ -204,4 +207,4 @@ run_case no_billing 1 'cannot access all required organization settings'
 run_case init_error 1 'Probe provider initialization failed'
 run_case bad_plan 1 'did not produce the expected import-only plan'
 run_case state 1 'Unexpected state file in the probe'
-echo "All 26 OIDC probe regression cases passed."
+echo "All $case_count OIDC probe regression cases passed."

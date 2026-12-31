@@ -17,9 +17,24 @@ review the exact new grants. The isolated probe requests:
 - Repository Actions: read
 - Metadata: read (automatic)
 
-The installation token is restricted to `.github`. These write-level
-Administration permissions are needed for specific reads; the probe never
-calls a mutation endpoint or apply.
+The token's repository permissions are limited to `.github`.
+Organization Administration write applies to the entire organization,
+not just that repository. The script needs these write-level permissions
+for specific reads; it never calls a mutation endpoint or apply.
+
+Before granting additional App permissions, audit every existing
+federation policy and token-creation step across coi-serviceworker,
+Formicarium, Paludarium and Vivarium. Keep policies restricted to trusted
+main-branch entrypoints and their required events. Require explicit,
+minimal `permission-*` inputs on every token request, and never execute
+unreviewed PR code in a job with OIDC access. Treat incoming artifacts
+as untrusted data and review the actions and dependencies in those jobs.
+A token request without permission inputs may inherit the installation's
+full permissions. Explicit inputs narrow the tokens issued by current
+code, but they do not prevent any trusted workflow from requesting the
+new App grants. The shared App therefore has a larger potential blast
+radius after a grant expansion; re-audit these entrypoints before
+approving any new grant.
 
 Register one new workload federation policy for this exact repository,
 workflow `.github/workflows/opentofu.yml`, branch `main`, event
