@@ -122,21 +122,29 @@ cleanup; inspect only the named disposable variable and compare its value with
 the non-secret ownership marker logged before creation before any manual
 removal. The token expires automatically.
 
-## Organization state backup
+## GitHub state backups
 
-The existing Org Terraform State Backup workflow renews the recorded
-encrypted state using OIDC, without a PAT. Its federation policy must
-match `.github/workflows/org-terraform-state-backup.yml` in this
-repository, branch `main`, and only `schedule`, `workflow_dispatch`
-and `workflow_run`. Add the two automatic events to the existing
-manual-only policy **before merging** the automatic migration.
+Both existing state backup callers renew their own recorded encrypted
+state using OIDC, without a PAT. Each needs its own federation policy
+in this repository, branch `main`, and only `schedule`,
+`workflow_dispatch` and `workflow_run`:
 
-The weekly and manually dispatched backups run on main. The post-apply
+| Caller workflow | State artifact | Repository variable |
+|---|---|---|
+| `org-terraform-state-backup.yml` | `terraform-state` | `LATEST_APPLY_RUN_ID` |
+| `dotgithub-terraform-state-backup.yml` | `terraform-state-dotgithub` | `LATEST_APPLY_RUN_ID_DOTGITHUB` |
+
+Register the dotgithub policy before merging the migration. The
+organization policy already covers the three events.
+
+The weekly and manually dispatched backups run on main. A post-apply
 backup runs only after a successful push or manually dispatched Apply
-on main from this repository and the exact organization Apply workflow.
-The reusable job independently verifies that provenance before minting
-a token. The event payload is not used as the state source: the live
-repository pointer remains authoritative.
+on main from this repository and the exact corresponding Apply
+workflow. The shared job independently checks that provenance,
+the trusted caller and its fixed state target before minting a token.
+The event payload is not used as the state source: the live repository
+pointer remains authoritative. The two callers cannot select each
+other's artifact or pointer.
 
 The backup uses the same module concurrency, encrypted artifact
 validation, 90-day renewal and pointer re-check as the former PAT job.
@@ -146,11 +154,11 @@ and advances the pointer. It does not decrypt state or run OpenTofu,
 and leaves the pending apply marker unchanged. The App token is
 revoked at the end of the job.
 
-Disabling and draining the same existing caller during recovery stops
-all backup modes. Follow the module's existing recovery instructions
-before any manual pointer edits.
+Disabling and draining each existing caller during recovery stops
+all its backup modes. Follow the corresponding module's existing
+recovery instructions before any manual pointer edits.
 
 The released PAT reusable workflow retains its original permission
-cap and interface for dotgithub and other callers that have not yet
-migrated. The organization backup has no PAT fallback; retain the
-existing PAT until its remaining consumers are verified and migrated.
+cap and interface for other callers that have not yet migrated.
+Neither local backup has a PAT fallback; retain the existing PAT
+until its remaining consumers are verified and migrated.

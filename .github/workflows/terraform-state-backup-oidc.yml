@@ -36,7 +36,7 @@ on:
         default: infra/github
 # Local-only OIDC backup. The released PAT workflow retains its original
 # interface for modules that have not migrated. The existing recovery
-# freeze still disables the org backup caller and drains its state runs.
+# freeze still disables each module's backup caller and drains its state runs.
 permissions: {}
 
 # Same key the apply and seed workflows use, so a backup never runs while
@@ -64,26 +64,37 @@ jobs:
           MODULE_DIR: ${{ inputs.working_directory }}
         with:
           script: |
+            const callers = {
+              'aletheia-works/.github/.github/workflows/org-terraform-state-backup.yml@refs/heads/main': {
+                directory: 'infra/github-org', artifact: 'terraform-state',
+                variable: 'LATEST_APPLY_RUN_ID', apply: '.github/workflows/org-terraform-apply.yml',
+              },
+              'aletheia-works/.github/.github/workflows/dotgithub-terraform-state-backup.yml@refs/heads/main': {
+                directory: 'infra/dotgithub', artifact: 'terraform-state-dotgithub',
+                variable: 'LATEST_APPLY_RUN_ID_DOTGITHUB', apply: '.github/workflows/dotgithub-terraform-apply.yml',
+              },
+            };
+            const ref = process.env.GITHUB_WORKFLOW_REF;
             if (context.repo.owner !== 'aletheia-works' || context.repo.repo !== '.github' ||
-                context.ref !== 'refs/heads/main' ||
-                process.env.GITHUB_WORKFLOW_REF !== 'aletheia-works/.github/.github/workflows/org-terraform-state-backup.yml@refs/heads/main') {
+                context.ref !== 'refs/heads/main' || !Object.hasOwn(callers, ref)) {
               throw new Error('OIDC backup requires the trusted main-only entrypoint');
             }
+            const target = callers[ref];
             // The main ref alone is not a trust boundary for workflow_run.
             // Accept only successful applies from the exact trusted caller.
             const run = context.payload.workflow_run;
             const trustedApply = run?.conclusion === 'success' &&
               run.head_repository?.full_name === 'aletheia-works/.github' &&
               run.head_branch === 'main' &&
-              run.path === '.github/workflows/org-terraform-apply.yml' &&
+              run.path === target.apply &&
               ['push', 'workflow_dispatch'].includes(run.event);
             if (!['schedule', 'workflow_dispatch'].includes(context.eventName) &&
                 !(context.eventName === 'workflow_run' && trustedApply)) {
               throw new Error('Unexpected OIDC backup event or apply provenance');
             }
-            if (process.env.MODULE_DIR !== 'infra/github-org' ||
-                process.env.STATE_ARTIFACT_NAME !== 'terraform-state' ||
-                process.env.STATE_RUN_ID_VARIABLE !== 'LATEST_APPLY_RUN_ID') {
+            if (process.env.MODULE_DIR !== target.directory ||
+                process.env.STATE_ARTIFACT_NAME !== target.artifact ||
+                process.env.STATE_RUN_ID_VARIABLE !== target.variable) {
               throw new Error('Unexpected OIDC state target');
             }
 
@@ -147,7 +158,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           STATE_RUN_ID_VARIABLE: ${{ inputs.state_run_id_variable }}
-          QUEUED_RUN_ID: ${{ vars.LATEST_APPLY_RUN_ID }}
+          QUEUED_RUN_ID: ${{ (inputs.state_run_id_variable == 'LATEST_APPLY_RUN_ID' && vars.LATEST_APPLY_RUN_ID) || (inputs.state_run_id_variable == 'LATEST_APPLY_RUN_ID_DOTGITHUB' && vars.LATEST_APPLY_RUN_ID_DOTGITHUB) || '' }}
         with:
           github-token: ${{ steps.oidc.outputs.token }}
           script: |
