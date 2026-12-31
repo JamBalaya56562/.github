@@ -10,13 +10,39 @@ mkdir -p "$tmp/bin"
 export PATH="$tmp/bin:$PATH"
 export GH_TOKEN=synthetic-probe-token GITHUB_TOKEN=synthetic-probe-token
 export FIXTURE_TRACE="$tmp/trace"
-grep -Fq 'permission-organization-custom-org-roles: read' .github/workflows/opentofu.yml
-# shellcheck disable=SC2016 # GitHub expression is literal.
-grep -Fq 'client-id: ${{ vars.BOT_CLIENT_ID }}' .github/workflows/opentofu.yml
-grep -Fq 'permission-organization-administration: write' .github/workflows/opentofu.yml
-grep -Fq 'permission-administration: write' .github/workflows/opentofu.yml
-grep -Fq 'permission-actions: read' .github/workflows/opentofu.yml
-if grep -Eq 'private-key:|TF_TOKEN_GITHUB|TF_STATE_PASSPHRASE|tofu apply' .github/workflows/opentofu.yml; then exit 1; fi
+# Inspect the specific job and mint step, rather than matching permissions
+# present in unrelated jobs. The isolated read probe never gets state secrets.
+verify_read_probe() {
+  local json
+  json="$(yq -o=json '.' "$1")" || return 2
+  jq -e '
+    .jobs.probe as $probe |
+    [$probe.steps[] | select(.id == "app")] as $mint |
+    ($mint | length) == 1 and
+    ($mint[0].uses | startswith("actions/create-github-app-token@")) and
+    $mint[0].with == {
+      "client-id": "${{ vars.BOT_CLIENT_ID }}",
+      "owner": "aletheia-works",
+      "repositories": ".github",
+      "permission-organization-administration": "write",
+      "permission-members": "read",
+      "permission-organization-custom-org-roles": "read",
+      "permission-administration": "write",
+      "permission-actions": "read"
+    } and
+    ($probe | tostring | contains("TF_STATE_PASSPHRASE") | not)
+  ' <<< "$json" >/dev/null
+}
+verify_read_probe .github/workflows/opentofu.yml
+# A different job must not be able to satisfy the isolated probe's contract.
+yq 'del(.jobs.probe.steps[] | select(.id == "app") | .with."permission-actions")' \
+  .github/workflows/opentofu.yml > "$tmp/missing-probe-permission.yml"
+if verify_read_probe "$tmp/missing-probe-permission.yml"; then
+  echo 'FAIL: accepted missing read-probe permission'
+  exit 1
+fi
+if grep -Eq 'private-key:|TF_TOKEN_GITHUB|tofu apply' .github/workflows/opentofu.yml; then exit 1; fi
+
 
 # Parse YAML with Mike Farah yq v4; compare literal strings using jq.
 # Optional iteration accommodates other valid labeler rule types.

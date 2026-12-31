@@ -173,7 +173,14 @@ They do not execute an unreviewed pull request's configuration.
 
 A separate Variables read-only token resolves the exact live state
 pointer, rejects an unresolved apply, and rechecks the pointer and
-marker after the Plan. The provider token is scoped to the repositories
+marker after the Plan. A concurrent backup may renew the pointer without
+changing the encrypted state. In that case the verification fails closed
+and must be repeated after state writers finish. The diagnostic Plan
+deliberately does not share the Apply/backup concurrency group: GitHub
+Actions can cancel an already-pending job in that group, and a read-only
+diagnostic must never displace a state writer.
+
+The provider token is scoped to the repositories
 managed by the selected module. Organization Administration write is
 necessary for the organization Actions policy GET; repository
 Administration write is necessary for the dotgithub ruleset GET.
