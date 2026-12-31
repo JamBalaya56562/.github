@@ -62,15 +62,19 @@ test('seed rejects mismatched local module state targets but preserves reusable 
   const check = (env, ctx = local) => stepScript(seed, step)({}, ctx, {}, { env });
   const org = { MODULE_DIR: 'infra/github-org', STATE_ARTIFACT_NAME: 'terraform-state', STATE_RUN_ID_VARIABLE: 'LATEST_APPLY_RUN_ID' };
   const dotgithub = { MODULE_DIR: 'infra/dotgithub', STATE_ARTIFACT_NAME: 'terraform-state-dotgithub', STATE_RUN_ID_VARIABLE: 'LATEST_APPLY_RUN_ID_DOTGITHUB' };
-  for (const [name, env] of [['org', org], ['dotgithub', dotgithub]]) {
-    const caller = workflow(`${name}-terraform-apply`);
-    assert.ok(caller.includes(`working_directory: ${env.MODULE_DIR}`));
-    for (const [key, value] of [['state_artifact_name', env.STATE_ARTIFACT_NAME], ['state_run_id_variable', env.STATE_RUN_ID_VARIABLE]]) {
-      const explicit = caller.match(new RegExp(`^      ${key}: (.+)$`, 'm'));
-      if (explicit) assert.equal(explicit[1], value);
-      else assert.ok(apply.includes(`        default: ${value}`));
-    }
+  const orgCaller = workflow('org-terraform-apply');
+  assert.ok(orgCaller.includes(`working_directory: ${org.MODULE_DIR}`));
+  for (const [key, value] of [['state_artifact_name', org.STATE_ARTIFACT_NAME], ['state_run_id_variable', org.STATE_RUN_ID_VARIABLE]]) {
+    const explicit = orgCaller.match(new RegExp(`^      ${key}: (.+)$`, 'm'));
+    if (explicit) assert.equal(explicit[1], value);
+    else assert.ok(apply.includes(`        default: ${value}`));
   }
+  const dotgithubCaller = workflow('dotgithub-terraform-apply');
+  assert.match(dotgithubCaller, /uses: \.\/\.github\/workflows\/terraform-apply-oidc\.yml/);
+  const localApply = workflow('terraform-apply-oidc');
+  assert.ok(localApply.includes(`working-directory: ${dotgithub.MODULE_DIR}`));
+  assert.ok(localApply.includes(`STATE_ARTIFACT_NAME: ${dotgithub.STATE_ARTIFACT_NAME}`));
+  assert.ok(localApply.includes(`STATE_RUN_ID_VARIABLE: ${dotgithub.STATE_RUN_ID_VARIABLE}`));
   await check(org);
   await check(dotgithub);
   for (const env of [
@@ -510,6 +514,20 @@ test('OIDC and legacy backup retain identical state guards and artifact handling
 });
 
 const oidcApply = workflow('terraform-apply-oidc');
+test('dotgithub caller enables only the no-change OIDC proof on trusted main', () => {
+  const caller = workflow('dotgithub-terraform-apply');
+  assert.match(caller, /^name: Dotgithub Terraform Apply$/m);
+  assert.match(caller, /push:\n    branches:\n      - main/);
+  assert.match(caller, /workflow_dispatch:/);
+  assert.match(caller, /github\.repository == 'aletheia-works\/\.github' && github\.ref == 'refs\/heads\/main' && contains\(fromJSON\('\["push", "workflow_dispatch"\]'\), github\.event_name\)/);
+  assert.match(caller, /permissions:\n      contents: read\n      actions: write\n      issues: write\n      id-token: write/);
+  assert.match(caller, /uses: \.\/\.github\/workflows\/terraform-apply-oidc\.yml\n    with:\n      require_no_changes: true/);
+  assert.match(caller, /secrets:\n      TF_STATE_PASSPHRASE: \$\{\{ secrets\.TF_STATE_PASSPHRASE \}\}/);
+  assert.doesNotMatch(caller, /TF_TOKEN_GITHUB|private-key:|pull_request_target:|workflows\/terraform-apply\.yml'/);
+  const backupCaller = workflow('dotgithub-terraform-state-backup');
+  assert.match(backupCaller, /- "Dotgithub Terraform Apply"/);
+  assert.match(backupCaller, /github\.event\.workflow_run\.path == '\.github\/workflows\/dotgithub-terraform-apply\.yml'/);
+});
 
 test('OIDC Apply authenticates only from its exact trusted main caller', async () => {
   const step = 'Validate Apply authentication';

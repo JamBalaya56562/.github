@@ -1,37 +1,32 @@
 name: Dotgithub Terraform Apply
 
-# Thin caller for the reusable terraform-apply workflow. Targets the
-# `infra/dotgithub/` module that manages the `.github` repository
-# itself. Uses a distinct state artifact and run-id variable so it
-# coexists with the `infra/github-org/` module without clobbering its
-# state.
-
+# The existing entrypoint owns the dotgithub state writer. The first OIDC
+# Apply is restricted to an unchanged Plan until its state publication
+# and automatic backup have been verified.
 on:
   push:
     branches:
       - main
     paths:
       - 'infra/dotgithub/**'
-      - '.github/workflows/terraform-apply.yml'
+      - '.github/workflows/terraform-apply-oidc.yml'
+      - '.github/scripts/opentofu-oidc-apply.sh'
+      - '.github/scripts/opentofu-oidc-variables.cjs'
       - '.github/workflows/dotgithub-terraform-apply.yml'
   workflow_dispatch:
 
-permissions:
-  contents: read
-  actions: write
-  issues: write
+permissions: {}
 
 jobs:
   apply:
-    # Skip on forks. Same rationale as org-terraform-apply.yml — apply
-    # mutates real org infrastructure and depends on repo-scoped secrets
-    # / variables that don't exist in forks.
-    if: github.repository_owner == 'aletheia-works'
-    uses: ./.github/workflows/terraform-apply.yml
+    if: github.repository == 'aletheia-works/.github' && github.ref == 'refs/heads/main' && contains(fromJSON('["push", "workflow_dispatch"]'), github.event_name)
+    permissions:
+      contents: read
+      actions: write
+      issues: write
+      id-token: write
+    uses: ./.github/workflows/terraform-apply-oidc.yml
     with:
-      working_directory: infra/dotgithub
-      state_artifact_name: terraform-state-dotgithub
-      state_run_id_variable: LATEST_APPLY_RUN_ID_DOTGITHUB
+      require_no_changes: true
     secrets:
-      TF_TOKEN_GITHUB: ${{ secrets.TF_TOKEN_GITHUB }}
       TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}

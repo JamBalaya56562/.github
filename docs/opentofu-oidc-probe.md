@@ -199,8 +199,8 @@ until the production Plan and Apply trust boundaries are migrated.
 
 ## Preparing the dotgithub Apply migration
 
-The local-only `terraform-apply-oidc.yml` reusable is not yet called by
-either production caller. It accepts only the existing dotgithub Apply
+The local-only `terraform-apply-oidc.yml` reusable is used by the dotgithub
+production caller. It accepts only the existing dotgithub Apply
 caller on main, with a push or manual dispatch. It shares the existing
 dotgithub state concurrency group and recovery freeze.
 
@@ -216,7 +216,9 @@ If drift is detected, the initial verification stops before mutation.
 After successful owner-verified state publication and automatic backup,
 normal mode can use `require_no_changes: false` to apply reviewed changes.
 The initial switch itself requires separate owner coordination because a
-caller change on main triggers a production Apply.
+caller change on main triggers a production Apply. Register the federation
+policy before merging the caller switch; it must match the caller workflow,
+main, and only push and workflow_dispatch events.
 
 The workflow retains encrypted partial state and the pending marker when an
 Apply fails or is interrupted. It never advances the pointer until a

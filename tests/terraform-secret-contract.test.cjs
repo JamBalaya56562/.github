@@ -57,7 +57,7 @@ function secretBlock(yaml) {
   return block;
 }
 
-function declaredSecrets(yaml) {
+function declaredSecrets(yaml, required = false) {
   const definitions = new Map();
   let name;
   for (const line of secretBlock(yaml)) {
@@ -75,9 +75,9 @@ function declaredSecrets(yaml) {
     fields.set(field[1], field[2]);
   }
   for (const [secret, fields] of definitions) {
-    assert.equal(fields.get('required'), 'false',
-      secret + ' must remain optional for legacy inherited and environment-gated callers');
-    assert.ok(fields.get('description'), 'missing secret description: ' + secret);
+    assert.equal(fields.get('required'), String(required),
+      secret + ' has an unexpected required flag');
+    if (!required) assert.ok(fields.get('description'), 'missing secret description: ' + secret);
   }
   return [...definitions.keys()].sort();
 }
@@ -113,11 +113,29 @@ for (const [kind, contract] of Object.entries(contracts)) {
     assert.deepEqual(usedSecrets(yaml), [...contract].sort());
   });
   for (const module of ['dotgithub', 'org']) {
+    if (module === 'dotgithub' && kind === 'apply') continue;
     test(module + ' ' + kind + ' passes precisely the declared names', () => {
-      assert.deepEqual(mappedSecrets(workflow(module + '-terraform-' + kind)), [...contract].sort());
+      const caller = workflow(module + '-terraform-' + kind);
+      assert.ok(caller.includes('uses: ./.github/workflows/terraform-' + kind + '.yml'));
+      assert.deepEqual(mappedSecrets(caller), [...contract].sort());
+      assert.deepEqual(usedSecrets(caller), [...contract].sort());
     });
   }
 }
+
+test('dotgithub OIDC Apply declares, uses and maps only the state passphrase', () => {
+  const reusable = workflow('terraform-apply-oidc');
+  const caller = workflow('dotgithub-terraform-apply');
+  assert.match(caller, /uses: \.\/\.github\/workflows\/terraform-apply-oidc\.yml/);
+  assert.deepEqual(declaredSecrets(reusable, true), [passphrase]);
+  assert.deepEqual(usedSecrets(reusable), [passphrase]);
+  assert.deepEqual(mappedSecrets(caller), [passphrase]);
+  assert.deepEqual(usedSecrets(caller), [passphrase]);
+  assert.match(reusable, /^    environment: production$/m);
+  assert.throws(() => declaredSecrets(reusable.replace('required: true', 'required: false'), true), /required flag/);
+  const extra = caller.replace('    secrets:', '    secrets:\n      TF_TOKEN_GITHUB: ${{ secrets.TF_TOKEN_GITHUB }}');
+  assert.notDeepEqual(mappedSecrets(extra), [passphrase]);
+});
 
 test('only real secret use counts, not the caller example or inline YAML comments', () => {
   const yaml = workflow('terraform-apply').replace(

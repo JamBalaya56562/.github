@@ -47,7 +47,7 @@ callers of the reusable workflows in `.github/workflows/`.
 State is shipped as the `terraform-state-dotgithub` artifact and the
 latest run id is tracked in the `LATEST_APPLY_RUN_ID_DOTGITHUB` repo
 variable. The reusable plan/apply/autofix logic itself lives in
-`terraform-plan.yml` / `terraform-apply.yml` / `terraform-autofix.yml`
+`terraform-plan.yml` / `terraform-apply-oidc.yml` / `terraform-autofix.yml`
 — see [`infra/github-org/README.md`](../github-org/README.md#why-reusable-workflows-and-does-opentofu-care)
 for the isolation rationale.
 
@@ -58,6 +58,23 @@ for the isolation rationale.
 Edit the `.tf` files on a branch and open a PR. CI runs `tofu plan` and
 posts the diff as a PR comment; merging to `main` triggers
 `tofu apply` automatically.
+
+**Initial OIDC verification:** the Apply caller temporarily requires an
+unchanged Plan (`require_no_changes: true`). Do not merge ordinary
+configuration changes while this guard is active. If a Plan detects drift,
+the run stops before the pending marker or resource mutation. Investigate
+the drift,
+verify the existing pointer and absence of a pending marker, and keep
+the guard enabled. Do not change live settings simply to pass the pilot.
+If the live settings are intentional and acceptable, a separately reviewed
+corrective PR may reconcile the configuration to those settings while
+state writers are disabled and drained. Verify an unchanged Plan from the
+new main before resuming the pilot. If the drift cannot safely be reconciled,
+pause the migration and coordinate a reviewed recovery; do not relax the
+guard. If a pending marker exists, follow the interrupted-apply procedure
+below. Only after the initial no-change Apply, state publication and
+automatic backup are verified may a separately reviewed PR restore normal
+mode and ordinary configuration changes resume.
 
 Provider versions are pinned in the committed `.terraform.lock.hcl`.
 Dependabot uses the OpenTofu ecosystem to update provider constraints
@@ -246,6 +263,13 @@ After recovery, open a temporary verification PR from current main
 with a documentation-only change under this module's directory (leave
 the OpenTofu configuration unchanged). Review the resulting Actions
 plan for only expected remaining changes, not necessarily zero changes.
+If the initial OIDC no-change guard is still active, the verification Plan
+must be unchanged. If it contains changes, do not dispatch Apply or disable
+the guard. Keep apply and backup disabled and drained. A separately reviewed
+corrective PR may reconcile the configuration to verified, intended live
+settings with the guard still enabled. Repeat verification from the new main
+before re-enabling either caller. If this cannot be done safely, stop and
+keep the migration paused; do not change live settings to obtain a no-op.
 Record the complete planned head shown in its PR plan comment. Before
 closing the temporary PR, check that it matches the current head using
 `gh pr view <PR> --json headRefOid --jq .headRefOid`. In a git checkout
@@ -280,10 +304,14 @@ repeat that fetch and comparison before dispatching an apply or ending
 the freeze. If main has changed, stop, disable and drain apply and
 backup again, and repeat
 verification with a new or updated PR based on current main; rerunning
-the old PR head is not sufficient. Dispatch a fresh apply only for
-reviewed unapplied changes and confirm its result. If no further apply
-is needed, an owner can close the corresponding apply-failure issue
-after confirming reconciliation and successful backup renewal.
+the old PR head is not sufficient. While the initial OIDC no-change
+guard is active, dispatch only the unchanged verification Apply to complete
+the pilot, then verify its state publication and automatic backup. Do not
+dispatch a changed Plan or relax the guard before those checks succeed.
+After the pilot, dispatch a fresh apply only for reviewed unapplied
+changes and confirm its result. If no further apply is needed, an owner
+can close the corresponding apply-failure issue after confirming
+reconciliation and successful backup renewal.
 Preserve all available artifacts; recover the passphrase or use a reviewed
 migration rather than discarding state because its key is unavailable.
 
