@@ -21,7 +21,7 @@ splitting by resource type costs more in navigation than it saves.
 | `github_team` + `github_organization_role_team` (`security_managers`) | `security-managers` team bound to the predefined `security_manager` org role |
 | `github_team_membership` (`security_managers`) | Members of the security-managers team |
 | `github_team` + `github_team_membership` + `github_team_repository` (`maintainers`) | `maintainers` team that CODEOWNERS files name; write access to each repository in `var.maintainer_repositories` |
-| `restapi_object.actions_policy` | Org Actions policies allowing `pull_request_target` for the listed workflows in `var.pull_request_target_repositories` (GitHub blocks it in public repos by default from 2026-12-02). Managed via `Mastercard/restapi` until `integrations/github` gains a native resource. The token needs the `admin:org` scope. |
+| `restapi_object.actions_policy` | Org Actions policies allowing `pull_request_target` for the listed workflows in `var.pull_request_target_repositories` (GitHub blocks it in public repos by default from 2026-12-02). Managed via `Mastercard/restapi` until `integrations/github` gains a native resource. The token needs organization Administration write access. |
 
 A short list of org attributes that the provider does **not** cover yet
 (2FA enforcement, several Repo-policy toggles, Organization Rulesets,
@@ -32,13 +32,13 @@ catches up.
 ## CI workflows
 
 Shared plan/apply logic lives in `.github/workflows/terraform-plan.yml` and
-`.github/workflows/terraform-apply.yml` as **reusable workflows** (`on:
+`.github/workflows/terraform-apply-oidc.yml` as **reusable workflows** (`on:
 workflow_call`). Each consumer repo calls them through a thin wrapper.
 
 | File | Purpose |
 |---|---|
 | `.github/workflows/terraform-plan.yml` | Reusable — `tofu plan` + PR comment |
-| `.github/workflows/terraform-apply.yml` | Reusable — `tofu apply` + auto-filed failure issue |
+| `.github/workflows/terraform-apply-oidc.yml` | Reusable OIDC `tofu apply` + auto-filed failure issue |
 | `.github/workflows/terraform-autofix.yml` | Reusable — `tofu fmt -recursive` and pushes fixes back to the PR branch, for a PR from the calling repo or by someone with write access to it |
 | `.github/workflows/org-terraform-plan.yml` | Thin caller for this repo's `infra/github-org/` |
 | `.github/workflows/org-terraform-apply.yml` | Thin caller for this repo's `infra/github-org/` |
@@ -63,9 +63,10 @@ orchestrates the `tofu` binary — and sharing the workflow logic removes
   seed-state and backup share the group named after the state artifact
   (`terraform-state`), and each PR's plan runs in its own
   `terraform-state-plan-<PR number>` group.
-- **Secrets** are passed by name from new callers: map `TF_TOKEN_GITHUB`
-  and `TF_STATE_PASSPHRASE` for plan and apply, or only
-  `TF_TOKEN_GITHUB` for autofix. Existing callers using
+- **Secrets** are passed by name: this OIDC Apply uses only
+  `TF_STATE_PASSPHRASE`. The existing Plan and seed workflows still use
+  `TF_TOKEN_GITHUB` and `TF_STATE_PASSPHRASE`, and autofix uses only
+  `TF_TOKEN_GITHUB`. Legacy callers using
   `secrets: inherit` remain compatible. A same-named secret in the
   apply job's environment takes precedence over repository or
   organization secrets. Reusable workflows resolve secrets in the
@@ -95,7 +96,21 @@ go through the `seed-state.yml` dispatch workflow.
 
 Edit the `.tf` files on a branch and open a PR. CI runs `tofu plan` and
 posts the diff as a PR comment; merging to `main` triggers
-`tofu apply` automatically.
+`tofu apply` automatically. During the initial OIDC proof, the Apply
+caller requires an unchanged Plan and refuses any changed Plan before
+mutation. The production Environment remains in use without routine
+manual approval. After the initial Apply and automatic encrypted backup
+are verified, enable normal changes in a separate reviewed PR.
+
+The organization provider uses a short-lived GitHub App token scoped to
+five repositories and explicit organization Administration write, Members
+write, custom organization roles read, repository Administration write,
+and Actions read permissions. A separate Variables token is confined to
+`.github`. Organization permissions themselves remain organization-wide.
+The workflow uses the recorded encrypted state, applies only the exact
+saved encrypted Plan, and preserves the existing pending marker and
+backup concurrency group. Apply reruns never mutate state: inspect the
+pending marker, reconcile if necessary, and use a fresh current-main run.
 
 ### First-time bootstrap (import existing org)
 

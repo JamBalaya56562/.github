@@ -1,11 +1,14 @@
 name: Terraform Apply (OIDC)
 
-# Local-only Apply for the existing dotgithub caller. The legacy reusable
-# remains available to other modules while their authentication is migrated.
-# Do not enable the caller until its main-only federation policy is registered.
+# Local-only Apply for the two trusted organization repository callers.
+# Each module keeps its own state writer and exact federation policy.
 on:
   workflow_call:
     inputs:
+      module:
+        description: Fixed state target (dotgithub or github-org).
+        type: string
+        default: dotgithub
       require_no_changes:
         description: Require an unchanged Plan for the initial OIDC proof.
         type: boolean
@@ -17,7 +20,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: terraform-state-dotgithub
+  group: ${{ inputs.module == 'github-org' && 'terraform-state' || 'terraform-state-dotgithub' }}
   cancel-in-progress: false
 
 jobs:
@@ -33,19 +36,32 @@ jobs:
       id-token: write
     defaults:
       run:
-        working-directory: infra/dotgithub
+        working-directory: ${{ inputs.module == 'github-org' && 'infra/github-org' || 'infra/dotgithub' }}
 
     steps:
       - name: Validate Apply authentication
         id: auth_guard
+        env:
+          APPLY_MODULE: ${{ inputs.module }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
+            const module = process.env.APPLY_MODULE;
+            const targets = {
+              dotgithub: { directory: 'infra/dotgithub', caller: '.github/workflows/dotgithub-terraform-apply.yml', pointer: 'LATEST_APPLY_RUN_ID_DOTGITHUB', artifact: 'terraform-state-dotgithub' },
+              'github-org': { directory: 'infra/github-org', caller: '.github/workflows/org-terraform-apply.yml', pointer: 'LATEST_APPLY_RUN_ID', artifact: 'terraform-state' },
+            };
+            if (!Object.hasOwn(targets, module)) throw new Error('Unknown Apply module');
+            const target = targets[module];
             if (context.repo.owner !== 'aletheia-works' || context.repo.repo !== '.github' ||
                 context.ref !== 'refs/heads/main' || !['push', 'workflow_dispatch'].includes(context.eventName) ||
-                process.env.GITHUB_WORKFLOW_REF !== 'aletheia-works/.github/.github/workflows/dotgithub-terraform-apply.yml@refs/heads/main') {
-              throw new Error('OIDC Apply requires the trusted dotgithub main entrypoint');
+                process.env.GITHUB_WORKFLOW_REF !== 'aletheia-works/.github/' + target.caller + '@refs/heads/main') {
+              throw new Error('OIDC Apply requires the trusted main entrypoint for its module');
             }
+            core.setOutput('module_dir', target.directory);
+            core.setOutput('caller_path', target.caller);
+            core.setOutput('pointer', target.pointer);
+            core.setOutput('artifact', target.artifact);
             const attempt = process.env.GITHUB_RUN_ATTEMPT;
             if (!/^[1-9][0-9]*$/.test(attempt ?? '')) throw new Error('Invalid Apply attempt');
             const rerun = attempt !== '1';
@@ -58,6 +74,9 @@ jobs:
         id: freshness_before
         if: steps.auth_guard.outputs.rerun == 'false'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          MODULE_DIR: ${{ steps.auth_guard.outputs.module_dir }}
+          CALLER_PATH: ${{ steps.auth_guard.outputs.caller_path }}
         with:
           script: |
             const { data } = await github.rest.git.getRef({ ...context.repo, ref: 'heads/main' });
@@ -67,8 +86,8 @@ jobs:
             // Compare the full trees/entries of every Apply input. An
             // unrelated main merge need not cancel this reviewed Apply.
             const inputs = [
-              'infra/dotgithub',
-              '.github/workflows/dotgithub-terraform-apply.yml',
+              process.env.MODULE_DIR,
+              process.env.CALLER_PATH,
               '.github/workflows/terraform-apply-oidc.yml',
               '.github/scripts/opentofu-oidc-apply.sh',
               '.github/scripts/opentofu-oidc-variables.cjs',
@@ -79,7 +98,7 @@ jobs:
               if (tree.truncated) throw new Error('Cannot verify a truncated Apply input tree');
               return inputs.map(path => {
                 const entry = tree.tree.find(item => item.path === path);
-                const expectedType = path === 'infra/dotgithub' ? 'tree' : 'blob';
+                const expectedType = path === process.env.MODULE_DIR ? 'tree' : 'blob';
                 const allowedModes = expectedType === 'tree' ? ['040000'] : ['100644', '100755'];
                 if (!entry || entry.type !== expectedType || !allowedModes.includes(entry.mode) || !/^[0-9a-f]{40}$/.test(entry.sha ?? '')) {
                   throw new Error('Cannot verify an Apply input tree entry');
@@ -119,7 +138,7 @@ jobs:
         id: pending_guard
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          STATE_RUN_ID_VARIABLE: LATEST_APPLY_RUN_ID_DOTGITHUB
+          STATE_RUN_ID_VARIABLE: ${{ steps.auth_guard.outputs.pointer }}
         with:
           github-token: ${{ steps.oidc.outputs.token }}
           script: |
@@ -144,7 +163,7 @@ jobs:
 
       - name: Mint scoped provider token
         id: app
-        if: steps.auth_guard.outputs.rerun == 'false'
+        if: steps.auth_guard.outputs.rerun == 'false' && inputs.module == 'dotgithub'
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.BOT_CLIENT_ID }}
@@ -155,6 +174,20 @@ jobs:
           permission-issues: write
           permission-contents: read
 
+      - name: Mint scoped organization provider token
+        id: org_app
+        if: steps.auth_guard.outputs.rerun == 'false' && inputs.module == 'github-org'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          owner: aletheia-works
+          repositories: .github,coi-serviceworker,formicarium,paludarium,vivarium
+          permission-organization-administration: write
+          permission-members: write
+          permission-organization-custom-org-roles: read
+          permission-administration: write
+          permission-actions: read
+
       # A reusable caller must use a fresh run for apply after seed. Do
       # not proceed with stale state or replace an artifact from an earlier
       # job/attempt under the same run ID.
@@ -162,7 +195,7 @@ jobs:
         id: artifact_guard
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          STATE_ARTIFACT_NAME: terraform-state-dotgithub
+          STATE_ARTIFACT_NAME: ${{ steps.auth_guard.outputs.artifact }}
         with:
           script: |
             const { data } = await github.rest.actions.listWorkflowRunArtifacts({
@@ -188,7 +221,7 @@ jobs:
         id: source
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          STATE_RUN_ID_VARIABLE: LATEST_APPLY_RUN_ID_DOTGITHUB
+          STATE_RUN_ID_VARIABLE: ${{ steps.auth_guard.outputs.pointer }}
         with:
           github-token: ${{ steps.oidc.outputs.token }}
           script: |
@@ -217,8 +250,8 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: terraform-state-dotgithub
-          path: infra/dotgithub/
+          name: ${{ steps.auth_guard.outputs.artifact }}
+          path: ${{ steps.auth_guard.outputs.module_dir }}/
           run-id: ${{ steps.source.outputs.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -226,17 +259,17 @@ jobs:
         id: require_state
         if: steps.state.outcome != 'success' && steps.source.outputs.run_id != ''
         env:
-          VARIABLE: LATEST_APPLY_RUN_ID_DOTGITHUB
+          VARIABLE: ${{ steps.auth_guard.outputs.pointer }}
           RUN_ID: ${{ steps.source.outputs.run_id }}
-          ARTIFACT: terraform-state-dotgithub
-          MODULE_DIR: infra/dotgithub
+          ARTIFACT: ${{ steps.auth_guard.outputs.artifact }}
+          MODULE_DIR: ${{ steps.auth_guard.outputs.module_dir }}
         run: |
           echo "::error::${VARIABLE} points at run ${RUN_ID}, but its ${ARTIFACT} artifact could not be downloaded. Refusing to continue with an empty state. Retry if transient. If confirmed lost, disable and drain the module apply and backup callers before recovery imports; follow the module README, then rebuild ${MODULE_DIR} in a new Seed Terraform State run with start_from_empty_state=true and expected_recovery_source equal to the current repository variable; disable both after the first import. Import every remaining resource in a fresh run."
           exit 1
 
       - name: Prepare saved Plan
         env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token || steps.org_app.outputs.token }}
           TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}
           REQUIRE_NO_CHANGES: ${{ inputs.require_no_changes }}
         run: bash ../../.github/scripts/opentofu-oidc-apply.sh prepare
@@ -244,6 +277,9 @@ jobs:
       - name: Verify current main before marking Apply pending
         id: freshness_after
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          MODULE_DIR: ${{ steps.auth_guard.outputs.module_dir }}
+          CALLER_PATH: ${{ steps.auth_guard.outputs.caller_path }}
         with:
           script: |
             const { data } = await github.rest.git.getRef({ ...context.repo, ref: 'heads/main' });
@@ -253,8 +289,8 @@ jobs:
             // Compare the full trees/entries of every Apply input. An
             // unrelated main merge need not cancel this reviewed Apply.
             const inputs = [
-              'infra/dotgithub',
-              '.github/workflows/dotgithub-terraform-apply.yml',
+              process.env.MODULE_DIR,
+              process.env.CALLER_PATH,
               '.github/workflows/terraform-apply-oidc.yml',
               '.github/scripts/opentofu-oidc-apply.sh',
               '.github/scripts/opentofu-oidc-variables.cjs',
@@ -265,7 +301,7 @@ jobs:
               if (tree.truncated) throw new Error('Cannot verify a truncated Apply input tree');
               return inputs.map(path => {
                 const entry = tree.tree.find(item => item.path === path);
-                const expectedType = path === 'infra/dotgithub' ? 'tree' : 'blob';
+                const expectedType = path === process.env.MODULE_DIR ? 'tree' : 'blob';
                 const allowedModes = expectedType === 'tree' ? ['040000'] : ['100644', '100755'];
                 if (!entry || entry.type !== expectedType || !allowedModes.includes(entry.mode) || !/^[0-9a-f]{40}$/.test(entry.sha ?? '')) {
                   throw new Error('Cannot verify an Apply input tree entry');
@@ -288,7 +324,7 @@ jobs:
         id: mark_pending
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          STATE_RUN_ID_VARIABLE: LATEST_APPLY_RUN_ID_DOTGITHUB
+          STATE_RUN_ID_VARIABLE: ${{ steps.auth_guard.outputs.pointer }}
           SOURCE_RUN_ID: ${{ steps.source.outputs.run_id }}
         with:
           github-token: ${{ steps.oidc.outputs.token }}
@@ -310,7 +346,7 @@ jobs:
       - name: Tofu Apply
         id: apply
         env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token || steps.org_app.outputs.token }}
           TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}
         run: bash ../../.github/scripts/opentofu-oidc-apply.sh apply
 
@@ -318,7 +354,7 @@ jobs:
       # an unencrypted legacy input or a state from a skipped apply.
       - name: Require encrypted state before upload
         id: encrypted_state
-        if: always() && (steps.apply.outcome == 'success' || steps.apply.outcome == 'failure' || steps.apply.outcome == 'cancelled') && hashFiles('infra/dotgithub/terraform.tfstate') != ''
+        if: always() && (steps.apply.outcome == 'success' || steps.apply.outcome == 'failure' || steps.apply.outcome == 'cancelled') && hashFiles(format('{0}/terraform.tfstate', steps.auth_guard.outputs.module_dir)) != ''
         run: |
           set -euo pipefail
           if ! jq -es '
@@ -339,8 +375,8 @@ jobs:
         if: always() && steps.encrypted_state.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: terraform-state-dotgithub
-          path: infra/dotgithub/terraform.tfstate
+          name: ${{ steps.auth_guard.outputs.artifact }}
+          path: ${{ steps.auth_guard.outputs.module_dir }}/terraform.tfstate
           retention-days: 90
           overwrite: false
           if-no-files-found: error
@@ -354,7 +390,7 @@ jobs:
         if: always() && steps.apply.outcome == 'success' && steps.upload.outcome == 'success'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          STATE_RUN_ID_VARIABLE: LATEST_APPLY_RUN_ID_DOTGITHUB
+          STATE_RUN_ID_VARIABLE: ${{ steps.auth_guard.outputs.pointer }}
           SOURCE_RUN_ID: ${{ steps.source.outputs.run_id }}
         with:
           github-token: ${{ steps.oidc.outputs.token }}
@@ -391,7 +427,7 @@ jobs:
         if: always() && steps.auth_guard.outcome == 'success' && steps.apply.outcome == 'success' && steps.publish_pointer.outcome == 'success'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          STATE_RUN_ID_VARIABLE: LATEST_APPLY_RUN_ID_DOTGITHUB
+          STATE_RUN_ID_VARIABLE: ${{ steps.auth_guard.outputs.pointer }}
         with:
           github-token: ${{ steps.oidc.outputs.token }}
           retries: 3
@@ -440,10 +476,10 @@ jobs:
           (failure() && steps.artifact_guard.outputs.artifact_exists != 'true'))))
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          WORKING_DIRECTORY: infra/dotgithub
+          WORKING_DIRECTORY: ${{ steps.auth_guard.outputs.module_dir }}
           FAILURE_ISSUE_LABELS: '["type: bug","priority: p0","scope: infra","status: apply-failure"]'
           FAILURE_ISSUE_TYPE: Bug
-          PENDING_VARIABLE: LATEST_APPLY_RUN_ID_DOTGITHUB
+          PENDING_VARIABLE: ${{ steps.auth_guard.outputs.pointer }}
           PENDING_RUN_ID: ${{ steps.pending_guard.outputs.pending_run_id }}
           RERUN_MARKER_UNVERIFIED: ${{ steps.auth_guard.outputs.rerun == 'true' && steps.pending_guard.outcome != 'success' && steps.pending_guard.outputs.pending_run_id == '' }}
           MARK_PENDING: ${{ steps.mark_pending.outcome }}
@@ -540,7 +576,7 @@ jobs:
         if: always() && steps.auth_guard.outcome == 'success' && steps.apply.outcome == 'success' && steps.publish_pointer.outcome == 'success' && steps.clear_pending.outcome == 'success'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          WORKING_DIRECTORY: infra/dotgithub
+          WORKING_DIRECTORY: ${{ steps.auth_guard.outputs.module_dir }}
           FAILURE_ISSUE_LABELS: '["type: bug","priority: p0","scope: infra","status: apply-failure"]'
         with:
           script: |
@@ -581,7 +617,12 @@ jobs:
         working-directory: .
         env:
           TEMP_DIR: ${{ runner.temp }}
-        run: rm -rf -- "$TEMP_DIR/dotgithub-oidc-apply"
+          APPLY_MODULE: ${{ inputs.module }}
+        run: |
+          case "$APPLY_MODULE" in
+            dotgithub|github-org) rm -rf -- "$TEMP_DIR/$APPLY_MODULE-oidc-apply" ;;
+            *) exit 1 ;;
+          esac
 
       - name: Revoke scoped Variables token
         # A completed state publication must still trigger its backup if token cleanup is unconfirmed.

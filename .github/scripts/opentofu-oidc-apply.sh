@@ -1,15 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Only the fixed reviewed-main dotgithub module may reach this script.
+# Only the fixed reviewed-main module entrypoints may reach this script.
 # The saved plan remains on the ephemeral runner and is never uploaded.
 umask 077
 export TF_IN_AUTOMATION=true TF_LOG=OFF
 fail() { printf '::error::%s (raw response withheld).\n' "$1"; exit 1; }
 [[ "${GITHUB_REPOSITORY:-}" == 'aletheia-works/.github' &&
-   "${GITHUB_REF:-}" == 'refs/heads/main' &&
-   "${GITHUB_WORKFLOW_REF:-}" == 'aletheia-works/.github/.github/workflows/dotgithub-terraform-apply.yml@refs/heads/main' ]] || fail 'Unexpected Apply entrypoint'
+   "${GITHUB_REF:-}" == 'refs/heads/main' ]] || fail 'Unexpected Apply entrypoint'
+case "${GITHUB_WORKFLOW_REF:-}" in
+  aletheia-works/.github/.github/workflows/dotgithub-terraform-apply.yml@refs/heads/main)
+    module=dotgithub
+    expected_scope='aletheia-works/.github'
+    ;;
+  aletheia-works/.github/.github/workflows/org-terraform-apply.yml@refs/heads/main)
+    module=github-org
+    expected_scope="$(printf '%s\n' aletheia-works/{.github,coi-serviceworker,formicarium,paludarium,vivarium})"
+    ;;
+  *) fail 'Unexpected Apply entrypoint' ;;
+esac
 [[ "${GITHUB_EVENT_NAME:-}" == push || "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ]] || fail 'Unexpected Apply event'
-[[ "${PWD##*/}" == dotgithub && -n "${GH_TOKEN:-}" && -n "${RUNNER_TEMP:-}" ]] || fail 'Unexpected module or missing token'
+[[ "${PWD##*/}" == "$module" && -n "${GH_TOKEN:-}" && -n "${RUNNER_TEMP:-}" ]] || fail 'Unexpected module or missing token'
 [[ "${TF_STATE_PASSPHRASE:-}" =~ ^[0-9a-f]{64}$ ]] || fail 'Missing or invalid state passphrase'
 [[ -f terraform.tfstate && ! -L terraform.tfstate ]] || fail 'Encrypted state file missing'
 if ! jq -es '
@@ -21,7 +31,7 @@ if ! jq -es '
 ' terraform.tfstate >/dev/null 2>&1; then
   fail 'Expected encrypted recorded state'
 fi
-plan_dir="$RUNNER_TEMP/dotgithub-oidc-apply"
+plan_dir="$RUNNER_TEMP/$module-oidc-apply"
 plan="$plan_dir/plan"
 export GITHUB_TOKEN="$GH_TOKEN" REST_API_BEARER="$GH_TOKEN"
 TF_ENCRYPTION="$(cat <<EOF
@@ -46,10 +56,10 @@ case "${1:-}" in
   prepare)
     # Check scope with the same provider token before marking Apply pending.
     # Do not introduce a second network failure point after the marker.
-    if ! repos="$(gh api --method GET installation/repositories --paginate --jq '.repositories[].full_name' 2>/dev/null)"; then
+    if ! repos="$(gh api --method GET installation/repositories --paginate --jq '.repositories[].full_name' 2>/dev/null | LC_ALL=C sort)"; then
       fail 'Could not verify Apply token repository scope'
     fi
-    [[ "$repos" == 'aletheia-works/.github' ]] || fail 'Unexpected Apply token repository scope'
+    [[ "$repos" == "$expected_scope" ]] || fail 'Unexpected Apply token repository scope'
     [[ "${REQUIRE_NO_CHANGES:-}" == true || "${REQUIRE_NO_CHANGES:-}" == false ]] || fail 'Invalid no-change gate'
     mkdir -m 700 "$plan_dir" || fail 'Saved Plan directory already exists'
     if ! tofu init -input=false -lockfile=readonly -no-color > "$plan_dir/init.log" 2>&1; then
@@ -94,7 +104,7 @@ case "${1:-}" in
           group_by(.) | map({key: .[0], value: length}) | from_entries),
         failed_resource_types: ([.[] | select(.type == "apply_errored") |
           (.hook.resource.resource_type // "unknown") |
-          if IN("github_repository", "github_repository_ruleset", "github_issue_label", "terraform_data") then . else "unknown" end] |
+          if IN("github_repository", "github_repository_ruleset", "github_issue_label", "github_organization_settings", "github_actions_organization_permissions", "github_actions_organization_workflow_permissions", "restapi_object", "github_membership", "github_team", "github_organization_role_team", "github_team_membership", "github_team_repository", "terraform_data") then . else "unknown" end] |
           group_by(.) | map({key: .[0], value: length}) | from_entries),
         changes: ([.[] | select(.type == "change_summary" and (.changes | type) == "object" and .changes.operation == "apply") | .changes |
           select((.add | count_field) and (.change | count_field) and (.remove | count_field)) |

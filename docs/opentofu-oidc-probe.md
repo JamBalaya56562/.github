@@ -214,8 +214,13 @@ The initial no-change Apply was verified on December 31, 2026:
 and its [automatic backup](https://github.com/aletheia-works/.github/actions/runs/52947537096)
 both succeeded, with identical encrypted state bytes. The dotgithub caller
 now uses `require_no_changes: false` for reviewed configuration changes
-on main. The reusable keeps the default of true for future migration
-pilots. The workflow applies the exact encrypted saved Plan, with state
+on main. The first normal-mode [Apply](https://github.com/aletheia-works/.github/actions/runs/52979878990)
+and its [automatic backup](https://github.com/aletheia-works/.github/actions/runs/52980211171)
+succeeded with no changes and matching encrypted state bytes.
+The reusable also supports the organization module with a fixed caller,
+state target and five-repository scope. The organization caller retains
+the no-change gate for its initial proof. The workflow applies the exact
+encrypted saved Plan, with state
 pointer and pending-marker guards unchanged.
 
 The workflow retains encrypted partial state and the pending marker when an

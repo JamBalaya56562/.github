@@ -1,33 +1,32 @@
 name: Org Terraform Apply
 
-# Thin caller for the reusable terraform-apply workflow. Triggered when
-# changes under `infra/github-org/` land on main, or by manual dispatch.
-
+# The trusted main entrypoint owns the organization OIDC state writer.
+# Require an unchanged Plan until the initial production proof succeeds.
 on:
   push:
     branches:
       - main
     paths:
       - 'infra/github-org/**'
-      - '.github/workflows/terraform-apply.yml'
+      - '.github/workflows/terraform-apply-oidc.yml'
+      - '.github/scripts/opentofu-oidc-apply.sh'
+      - '.github/scripts/opentofu-oidc-variables.cjs'
       - '.github/workflows/org-terraform-apply.yml'
   workflow_dispatch:
 
-permissions:
-  contents: read
-  actions: write
-  issues: write
+permissions: {}
 
 jobs:
   apply:
-    # Skip on forks. Apply mutates the real org and depends on repo-scoped
-    # secrets/variables (TF_TOKEN_GITHUB, LATEST_APPLY_RUN_ID) that don't
-    # exist in forks, so an upstream-sync push to a fork's main would
-    # otherwise trigger a guaranteed failure run.
-    if: github.repository_owner == 'aletheia-works'
-    uses: ./.github/workflows/terraform-apply.yml
+    if: github.repository == 'aletheia-works/.github' && github.ref == 'refs/heads/main' && contains(fromJSON('["push", "workflow_dispatch"]'), github.event_name)
+    permissions:
+      contents: read
+      actions: write
+      issues: write
+      id-token: write
+    uses: ./.github/workflows/terraform-apply-oidc.yml
     with:
-      working_directory: infra/github-org
+      module: github-org
+      require_no_changes: true
     secrets:
-      TF_TOKEN_GITHUB: ${{ secrets.TF_TOKEN_GITHUB }}
       TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}

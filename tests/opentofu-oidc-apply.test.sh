@@ -1,14 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ $# == 0 ]]; then
+  bash "$0" dotgithub
+  bash "$0" github-org
+  exit 0
+fi
+module="$1"
+case "$module" in
+  dotgithub) caller=dotgithub ;;
+  github-org) caller=org ;;
+  *) exit 1 ;;
+esac
+export TEST_MODULE="$module"
 # Real OpenTofu, built-in terraform_data only; no network provider or real API.
 root="$(cd "$(dirname "$0")/.." && pwd)"
 script="$root/.github/scripts/opentofu-oidc-apply.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
-mkdir -p "$tmp/bin" "$tmp/dotgithub" "$tmp/runner"
+mkdir -p "$tmp/bin" "$tmp/$module" "$tmp/runner"
 export PATH="$tmp/bin:$PATH"
 export GITHUB_REPOSITORY=aletheia-works/.github GITHUB_REF=refs/heads/main
-export GITHUB_WORKFLOW_REF=aletheia-works/.github/.github/workflows/dotgithub-terraform-apply.yml@refs/heads/main
+export GITHUB_WORKFLOW_REF="aletheia-works/.github/.github/workflows/$caller-terraform-apply.yml@refs/heads/main"
 export GITHUB_EVENT_NAME=workflow_dispatch GH_TOKEN=synthetic-provider-token
 export RUNNER_TEMP="$tmp/runner" REQUIRE_NO_CHANGES=true CHECKPOINT_DISABLE=1 TF_IN_AUTOMATION=true
 TF_STATE_PASSPHRASE="$(printf 'a%.0s' {1..64})"
@@ -18,14 +30,15 @@ cat > "$tmp/bin/gh" <<'EOF'
 set -euo pipefail
 [[ "$*" == "api --method GET installation/repositories --paginate --jq .repositories[].full_name" ]] || exit 99
 if [[ "${SCOPE_API_FAIL:-false}" == true ]]; then exit 1; fi
-if [[ "${BROAD_SCOPE:-false}" == true ]]; then
-  printf '%s\n' aletheia-works/.github aletheia-works/other
+if [[ "$TEST_MODULE" == github-org ]]; then
+  printf '%s\n' aletheia-works/{vivarium,paludarium,formicarium,coi-serviceworker,.github}
 else
   echo aletheia-works/.github
 fi
+if [[ "${BROAD_SCOPE:-false}" == true ]]; then echo aletheia-works/other; fi
 EOF
 chmod +x "$tmp/bin/gh"
-cd "$tmp/dotgithub"
+cd "$tmp/$module"
 cat > main.tf <<'EOF'
 variable "github_owner" {
   type = string
@@ -58,11 +71,17 @@ expect_fail() {
   fi
 }
 expect_fail env GITHUB_REF=refs/heads/other bash "$script" prepare
+if [[ "$module" == github-org ]]; then
+  expect_fail env GITHUB_WORKFLOW_REF=aletheia-works/.github/.github/workflows/dotgithub-terraform-apply.yml@refs/heads/main bash "$script" prepare
+  expect_fail env TEST_MODULE=dotgithub bash "$script" prepare
+else
+  expect_fail env GITHUB_WORKFLOW_REF=aletheia-works/.github/.github/workflows/org-terraform-apply.yml@refs/heads/main bash "$script" prepare
+fi
 expect_fail env GITHUB_EVENT_NAME=pull_request_target bash "$script" prepare
 expect_fail env BROAD_SCOPE=true bash "$script" prepare
 expect_fail env TF_STATE_PASSPHRASE=invalid bash "$script" prepare
 expect_fail bash "$script" apply
-[[ ! -e "$RUNNER_TEMP/dotgithub-oidc-apply" ]]
+[[ ! -e "$RUNNER_TEMP/${module}-oidc-apply" ]]
 cp terraform.tfstate "$tmp/encrypted"
 printf '{"version":4,"resources":[]}' > terraform.tfstate
 expect_fail bash "$script" prepare
@@ -70,10 +89,10 @@ mv "$tmp/encrypted" terraform.tfstate
 echo 'PASS: rejected untrusted target, broad token, invalid key, missing plan and plaintext state'
 
 bash "$script" prepare
-jq -e '.encrypted_data and .encryption_version' "$RUNNER_TEMP/dotgithub-oidc-apply/plan" >/dev/null
+jq -e '.encrypted_data and .encryption_version' "$RUNNER_TEMP/${module}-oidc-apply/plan" >/dev/null
 SCOPE_API_FAIL=true bash "$script" apply
 jq -e '.encrypted_data and .encryption_version' terraform.tfstate >/dev/null
-rm -rf -- "$RUNNER_TEMP/dotgithub-oidc-apply"
+rm -rf -- "$RUNNER_TEMP/${module}-oidc-apply"
 echo 'PASS: real encrypted no-change Plan and Apply'
 
 # Drift must stop a pilot before the workflow can create a pending marker.
@@ -82,7 +101,7 @@ cp terraform.tfstate "$tmp/before-drift"
 expect_fail bash "$script" prepare
 grep -Fq 'Initial OIDC Apply requires a no-change Plan' "$tmp/rejected.log"
 cmp terraform.tfstate "$tmp/before-drift"
-rm -rf -- "$RUNNER_TEMP/dotgithub-oidc-apply"
+rm -rf -- "$RUNNER_TEMP/${module}-oidc-apply"
 echo 'PASS: changed Plan rejected without mutating synthetic state'
 
 # Normal mode can apply the exact saved Plan once explicitly enabled.
@@ -93,7 +112,7 @@ jq -e '.encrypted_data and .encryption_version' terraform.tfstate >/dev/null
 echo 'PASS: real encrypted changed Plan and Apply in normal mode'
 
 # A real synthetic failed provisioner is summarized without raw details.
-rm -rf -- "$RUNNER_TEMP/dotgithub-oidc-apply"
+rm -rf -- "$RUNNER_TEMP/${module}-oidc-apply"
 cat >> main.tf <<'EOF'
 resource "terraform_data" "failure" {
   provisioner "local-exec" {

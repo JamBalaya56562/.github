@@ -1,10 +1,10 @@
 # GitHub provider configuration.
 #
 # Authentication:
-# - Reads a Personal Access Token from GITHUB_TOKEN.
-# - This module is operated exclusively from GitHub Actions; CI injects
-#   secrets.TF_TOKEN_GITHUB as GITHUB_TOKEN for plan/apply and
-#   seed-state runs.
+# - Reads a GitHub token from GITHUB_TOKEN.
+# - This module is operated exclusively from GitHub Actions. Apply uses
+#   an OIDC GitHub App installation token; Plan and seed-state still use
+#   secrets.TF_TOKEN_GITHUB.
 
 provider "github" {
   owner = var.github_owner
@@ -13,7 +13,7 @@ provider "github" {
 # REST client for the Actions policies API (see main.tf).
 #
 # Authentication: the bearer token is read from REST_API_BEARER, which CI
-# sets to the same secrets.TF_TOKEN_GITHUB as GITHUB_TOKEN above. Keeping
+# sets to the same scoped token as GITHUB_TOKEN above. Keeping
 # it out of a variable means the token never reaches plan files or state.
 provider "restapi" {
   uri                  = "https://api.github.com"
