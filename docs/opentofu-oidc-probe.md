@@ -101,20 +101,23 @@ including mixed rules, narrower and malformed fixtures.
 The proved read-only probe does not establish access to the state pointer
 and pending-apply repository variables. The manual `variables-probe`
 operation requests an installation token for `.github` alone with
-`variables: write` via the [documented OIDC REST exchange](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/workload-federation-in-github-apps#using-the-rest-api-directly).
-The Variables API supports installation tokens, but the official
-token-creation action and the documented access-token request schema do
-not currently list an explicit Variables permission input/property.
-This operation tests whether the REST endpoint accepts that scope;
-it fails closed if it is rejected, missing or broader than intended.
-It never falls back to a full-permission token.
+`actions_variables: write` via the [documented OIDC REST exchange](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/workload-federation-in-github-apps#using-the-rest-api-directly).
+The Variables API supports installation tokens. The permission key
+`actions_variables` is corroborated by public GitHub App API metadata
+and [GitHub's fine-grained permission table](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
+The official token-creation action and documented access-token request
+schema do not currently list a Variables input/property. This operation
+tests scoped issuance and fails closed if the requested grant is rejected,
+missing or broader than intended. It never requests an unrestricted token.
 
-An owner must approve Repository Variables read and write for the
-existing App installation before executing this operation. The probe
-creates one unique disposable repository variable, reads it, updates
-it, reads it again, deletes it and revokes the installation token.
-It does not read or modify the actual state pointers, pending markers,
-state artifacts or production credentials. A failed or ambiguous
-cleanup names only the disposable variable in the run log; inspect
-that variable before manually removing it. Do not delete a variable
-that the run did not successfully create.
+An owner must approve Repository Variables read and write for the existing
+App installation before executing this operation. The probe creates one
+unique disposable variable, reads it, updates it and reads it again.
+It does not read or modify actual state pointers, pending markers,
+state artifacts or production credentials. The separate always-run
+cleanup checks a per-run random ownership marker before deletion,
+including after an ambiguous create response, and revokes the token
+even if cleanup fails. Force-cancellation or runner loss can prevent
+cleanup; inspect only the named disposable variable and compare its value with
+the non-secret ownership marker logged before creation before any manual
+removal. The token expires automatically.
