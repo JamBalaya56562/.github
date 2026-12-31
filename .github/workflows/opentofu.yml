@@ -2,12 +2,20 @@ name: OpenTofu
 
 on:
   workflow_dispatch:
+    inputs:
+      operation:
+        description: Isolated verification to run
+        type: choice
+        options:
+          - read-probe
+          - variables-probe
+        default: read-probe
 
 permissions: {}
 
 jobs:
   probe:
-    if: github.repository == 'aletheia-works/.github' && github.ref == 'refs/heads/main'
+    if: github.repository == 'aletheia-works/.github' && github.ref == 'refs/heads/main' && inputs.operation == 'read-probe'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: opentofu-oidc-probe
@@ -43,3 +51,125 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           GITHUB_TOKEN: ${{ steps.app.outputs.token }}
         run: bash .github/scripts/opentofu-oidc-probe.sh
+
+  variables-probe:
+    if: github.repository == 'aletheia-works/.github' && github.ref == 'refs/heads/main' && inputs.operation == 'variables-probe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: opentofu-oidc-probe
+    permissions:
+      id-token: write
+    steps:
+      - name: Verify scoped OIDC repository variables
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CLIENT_ID: ${{ vars.BOT_CLIENT_ID }}
+        with:
+          script: |
+            const clientId = process.env.CLIENT_ID;
+            const runId = String(context.runId);
+            const attempt = process.env.GITHUB_RUN_ATTEMPT;
+            if (!clientId || !/^\d+$/.test(runId) || !/^\d+$/.test(attempt ?? '')) {
+              throw new Error('Missing probe identity');
+            }
+            const base = 'https://api.github.com';
+            const query = '?client_id=' + encodeURIComponent(clientId);
+            const variables = '/repos/aletheia-works/.github/actions/variables';
+            const name = 'OIDC_STATE_POINTER_PROBE_' + runId + '_' + attempt;
+            const path = variables + '/' + name;
+
+            // Do not log response bodies or fetch exceptions: they may contain
+            // credential material. Reject redirects and unexpected statuses.
+            async function request(method, endpoint, bearer, status, body) {
+              let response;
+              try {
+                response = await fetch(base + endpoint, {
+                  method,
+                  redirect: 'error',
+                  signal: AbortSignal.timeout(15000),
+                  headers: {
+                    Authorization: 'Bearer ' + bearer,
+                    Accept: 'application/vnd.github+json',
+                    'X-GitHub-Api-Version': '2026-03-10',
+                    ...(body ? { 'Content-Type': 'application/json' } : {}),
+                  },
+                  ...(body ? { body: JSON.stringify(body) } : {}),
+                });
+              } catch {
+                throw new Error('GitHub API request failed: ' + method + ' (transport)');
+              }
+              if (response.status !== status) {
+                throw new Error('GitHub API request failed: ' + method + ' (HTTP ' + response.status + ')');
+              }
+              if (status === 204 || (method === 'POST' && endpoint === variables)) return undefined;
+              try {
+                return await response.json();
+              } catch {
+                throw new Error('Unexpected GitHub API response');
+              }
+            }
+
+            let oidc;
+            try {
+              oidc = await core.getIDToken('https://github.com/login/oauth');
+            } catch {
+              throw new Error('Could not obtain GitHub Actions OIDC token');
+            }
+            if (typeof oidc !== 'string' || !oidc) throw new Error('Missing OIDC token');
+            core.setSecret(oidc);
+            const installation = await request('GET', '/orgs/aletheia-works/installation' + query, oidc, 200);
+            if (!Number.isSafeInteger(installation?.id) || installation.id <= 0 ||
+                installation.account?.login !== 'aletheia-works') {
+              throw new Error('Unexpected app installation');
+            }
+
+            let token;
+            let created = false;
+            try {
+              // The official action has no permission-variables input; test
+              // explicit scoping via the REST endpoint. Never omit permissions.
+              const issued = await request('POST', '/app/installations/' + installation.id + '/access_tokens' + query, oidc, 201, {
+                repositories: ['.github'],
+                permissions: { variables: 'write' },
+              });
+              token = issued?.token;
+              if (typeof token !== 'string' || !token) {
+                token = undefined;
+                throw new Error('Missing installation token');
+              }
+              core.setSecret(token);
+              if (issued.permissions?.variables !== 'write' ||
+                  Object.entries(issued.permissions).some(([key, value]) =>
+                    key !== 'variables' && !(key === 'metadata' && value === 'read'))) {
+                throw new Error('Unexpected installation token permissions; refusing to write');
+              }
+              const repos = await request('GET', '/installation/repositories?per_page=100', token, 200);
+              if (repos.total_count !== 1 || repos.repositories?.length !== 1 ||
+                  repos.repositories[0].full_name !== 'aletheia-works/.github') {
+                throw new Error('Unexpected installation token repository scope; refusing to write');
+              }
+              core.info('PASS: token restricted to .github and Variables write');
+              // A unique per-run name and POST (not upsert) ensure that we
+              // never overwrite or delete an existing production variable.
+              core.info('Probe variable: ' + name);
+              await request('POST', variables, token, 201, { name, value: 'probe-created' });
+              created = true;
+              const read = await request('GET', path, token, 200);
+              if (read.name !== name || read.value !== 'probe-created') throw new Error('Probe create readback mismatch');
+              await request('PATCH', path, token, 204, { name, value: 'probe-updated' });
+              const updated = await request('GET', path, token, 200);
+              if (updated.name !== name || updated.value !== 'probe-updated') throw new Error('Probe update readback mismatch');
+              core.info('PASS: isolated variable create, read and update');
+            } finally {
+              try {
+                if (created) {
+                  await request('DELETE', path, token, 204);
+                  core.info('PASS: isolated variable deleted');
+                }
+              } finally {
+                if (token) {
+                  await request('DELETE', '/installation/token', token, 204);
+                  core.info('PASS: installation token revoked');
+                }
+              }
+            }
