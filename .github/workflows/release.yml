@@ -24,7 +24,6 @@ on:
       - '.github/workflows/assign.yml'
       - '.github/workflows/claude-review.yml'
       - '.github/workflows/commitlint.yml'
-      - '.github/workflows/dependabot-auto-merge.yml'
       - '.github/workflows/dependency-review.yml'
       - '.github/workflows/labeler.yml'
       - '.github/workflows/terraform-apply.yml'
