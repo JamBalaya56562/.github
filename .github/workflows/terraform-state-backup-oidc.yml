@@ -1,4 +1,4 @@
-name: Terraform State Backup (OIDC pilot)
+name: Terraform State Backup (OIDC)
 
 # Reusable: renew one module's state artifact. Artifacts expire after at
 # most 90 days, so a module whose apply stays quiet for a quarter would
@@ -34,9 +34,9 @@ on:
         type: string
         required: false
         default: infra/github
-# Local-only OIDC pilot. The released PAT workflow keeps its original
-# permission cap. Keep this path within the org backup caller so the
-# existing recovery freeze disables both authentication modes together.
+# Local-only OIDC backup. The released PAT workflow retains its original
+# interface for modules that have not migrated. The existing recovery
+# freeze still disables the org backup caller and drains its state runs.
 permissions: {}
 
 # Same key the apply and seed workflows use, so a backup never runs while
@@ -65,10 +65,21 @@ jobs:
         with:
           script: |
             if (context.repo.owner !== 'aletheia-works' || context.repo.repo !== '.github' ||
-                context.eventName !== 'workflow_dispatch' || context.ref !== 'refs/heads/main' ||
-                context.payload.inputs?.use_oidc !== 'true' ||
+                context.ref !== 'refs/heads/main' ||
                 process.env.GITHUB_WORKFLOW_REF !== 'aletheia-works/.github/.github/workflows/org-terraform-state-backup.yml@refs/heads/main') {
-              throw new Error('OIDC backup requires the trusted main-only manual entrypoint');
+              throw new Error('OIDC backup requires the trusted main-only entrypoint');
+            }
+            // The main ref alone is not a trust boundary for workflow_run.
+            // Accept only successful applies from the exact trusted caller.
+            const run = context.payload.workflow_run;
+            const trustedApply = run?.conclusion === 'success' &&
+              run.head_repository?.full_name === 'aletheia-works/.github' &&
+              run.head_branch === 'main' &&
+              run.path === '.github/workflows/org-terraform-apply.yml' &&
+              ['push', 'workflow_dispatch'].includes(run.event);
+            if (!['schedule', 'workflow_dispatch'].includes(context.eventName) &&
+                !(context.eventName === 'workflow_run' && trustedApply)) {
+              throw new Error('Unexpected OIDC backup event or apply provenance');
             }
             if (process.env.MODULE_DIR !== 'infra/github-org' ||
                 process.env.STATE_ARTIFACT_NAME !== 'terraform-state' ||

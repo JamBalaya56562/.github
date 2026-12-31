@@ -400,12 +400,12 @@ test('plan comment identifies the actual PR head, not pull_request_target base S
 
 const oidcBackup = workflow('terraform-state-backup-oidc');
 
-test('backup OIDC authentication is limited to the existing org backup caller and exact state slot', async () => {
+test('backup OIDC authentication accepts only main schedule, manual dispatch and trusted successful Apply', async () => {
   const step = stepScript(oidcBackup, 'Validate backup authentication');
   const trusted = {
     repo: { owner: 'aletheia-works', repo: '.github' },
     eventName: 'workflow_dispatch', ref: 'refs/heads/main',
-    payload: { inputs: { use_oidc: 'true' } },
+    payload: {},
   };
   const org = {
     GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/org-terraform-state-backup.yml@refs/heads/main',
@@ -413,38 +413,56 @@ test('backup OIDC authentication is limited to the existing org backup caller an
     STATE_ARTIFACT_NAME: 'terraform-state',
     STATE_RUN_ID_VARIABLE: 'LATEST_APPLY_RUN_ID',
   };
+  const applyRun = {
+    conclusion: 'success',
+    head_repository: { full_name: 'aletheia-works/.github' },
+    head_branch: 'main',
+    path: '.github/workflows/org-terraform-apply.yml',
+    event: 'push',
+  };
   const check = (env, ctx = trusted) => step({}, ctx, {}, { env: { ...org, ...env } });
+  const afterApply = (run = applyRun) => check({}, {
+    ...trusted, eventName: 'workflow_run', payload: { workflow_run: run },
+  });
   await check({});
+  await check({}, { ...trusted, eventName: 'schedule' });
+  await afterApply();
+  await afterApply({ ...applyRun, event: 'workflow_dispatch' });
   await assert.rejects(() => check({ STATE_RUN_ID_VARIABLE: 'LATEST_APPLY_RUN_ID_DOTGITHUB' }), /Unexpected OIDC state target/);
   await assert.rejects(() => check({ STATE_ARTIFACT_NAME: 'terraform-state-dotgithub' }), /Unexpected OIDC state target/);
   await assert.rejects(() => check({ MODULE_DIR: 'infra/dotgithub' }), /Unexpected OIDC state target/);
-  await assert.rejects(() => check({}, { ...trusted, eventName: 'pull_request_target' }), /trusted main-only/);
-  await assert.rejects(() => check({}, { ...trusted, eventName: 'workflow_run' }), /trusted main-only/);
-  await assert.rejects(() => check({}, { ...trusted, eventName: 'schedule' }), /trusted main-only/);
+  await assert.rejects(() => check({}, { ...trusted, eventName: 'pull_request_target' }), /Unexpected OIDC backup event/);
+  await assert.rejects(() => check({}, { ...trusted, eventName: 'push' }), /Unexpected OIDC backup event/);
   await assert.rejects(() => check({}, { ...trusted, ref: 'refs/heads/feature' }), /trusted main-only/);
   await assert.rejects(() => check({}, { ...trusted, repo: { owner: 'fork', repo: '.github' } }), /trusted main-only/);
-  await assert.rejects(() => check({}, { ...trusted, payload: { inputs: { use_oidc: 'false' } } }), /trusted main-only/);
-  await assert.rejects(() => check({}, { ...trusted, payload: {} }), /trusted main-only/);
   await assert.rejects(() => check({ GITHUB_WORKFLOW_REF: 'aletheia-works/.github/.github/workflows/opentofu.yml@refs/heads/main' }), /trusted main-only/);
+  for (const run of [
+    { ...applyRun, conclusion: 'failure' },
+    { ...applyRun, conclusion: 'cancelled' },
+    { ...applyRun, head_repository: { full_name: 'fork/.github' } },
+    { ...applyRun, head_branch: 'feature' },
+    { ...applyRun, path: '.github/workflows/dotgithub-terraform-apply.yml' },
+    { ...applyRun, event: 'pull_request_target' },
+    { ...applyRun, event: 'workflow_run' },
+    {},
+  ]) {
+    await assert.rejects(() => afterApply(run), /Unexpected OIDC backup event or apply provenance/);
+  }
+  await assert.rejects(() => check({}, { ...trusted, eventName: 'workflow_run' }), /Unexpected OIDC backup event/);
 });
 
-test('the same existing backup caller owns both mutually exclusive authentication modes', () => {
+test('the existing org caller owns all backup events without PAT fallback; other callers retain their caps', () => {
   const entry = workflow('org-terraform-state-backup');
-  const [legacy, job] = entry.split('\n  backup-oidc:\n');
-  assert.ok(job);
-  assert.match(legacy, /use_oidc:\s+description:.*\n\s+type: boolean\s+default: false/);
-  assert.match(legacy, /github\.event_name != 'workflow_dispatch' \|\| !inputs\.use_oidc/);
-  assert.match(legacy, /github\.event\.workflow_run\.conclusion == 'success'/);
-  assert.match(legacy, /github\.event\.workflow_run\.head_repository\.full_name == github\.repository/);
-  assert.match(legacy, /github\.event\.workflow_run\.head_branch == 'main'/);
-  assert.match(legacy, /permissions:\s+contents: read\s+actions: write/);
-  assert.match(legacy, /uses: \.\/\.github\/workflows\/terraform-state-backup\.yml/);
-  assert.doesNotMatch(legacy, /id-token: write/);
-  assert.match(job, /github\.event_name == 'workflow_dispatch' &&\s+inputs\.use_oidc/);
-  assert.match(job, /github\.ref == 'refs\/heads\/main'/);
-  assert.match(job, /permissions:\s+contents: read\s+actions: write\s+id-token: write/);
-  assert.match(job, /uses: \.\/\.github\/workflows\/terraform-state-backup-oidc\.yml/);
-  assert.doesNotMatch(job, /secrets:|TF_TOKEN_GITHUB/);
+  assert.match(entry, /github\.repository == 'aletheia-works\/\.github'/);
+  assert.match(entry, /github\.ref == 'refs\/heads\/main'/);
+  assert.match(entry, /contains\(fromJSON\('\["schedule", "workflow_dispatch"\]'\), github\.event_name\)/);
+  assert.match(entry, /github\.event\.workflow_run\.conclusion == 'success'/);
+  assert.match(entry, /github\.event\.workflow_run\.head_repository\.full_name == github\.repository/);
+  assert.match(entry, /github\.event\.workflow_run\.head_branch == 'main'/);
+  assert.match(entry, /github\.event\.workflow_run\.path == '\.github\/workflows\/org-terraform-apply\.yml'/);
+  assert.match(entry, /permissions:\s+contents: read\s+actions: write\s+id-token: write/);
+  assert.match(entry, /uses: \.\/\.github\/workflows\/terraform-state-backup-oidc\.yml/);
+  assert.doesNotMatch(entry, /secrets:|TF_TOKEN_GITHUB|use_oidc|terraform-state-backup\.yml/);
   assert.doesNotMatch(workflow('opentofu'), /terraform-state-backup|backup-github-org|backup-dotgithub/);
   assert.doesNotMatch(workflow('dotgithub-terraform-state-backup'), /use_oidc|id-token: write/);
   assert.match(backup, /\npermissions:\n  contents: read\n  actions: write/);
@@ -456,7 +474,7 @@ test('the same existing backup caller owns both mutually exclusive authenticatio
   assert.doesNotMatch(oidcBackup, /TF_TOKEN_GITHUB/);
 });
 
-test('OIDC pilot and legacy backup retain identical state guards and artifact handling', () => {
+test('OIDC and legacy backup retain identical state guards and artifact handling', () => {
   for (const yaml of [backup, oidcBackup]) {
     assert.match(yaml, /group: \$\{\{ inputs\.state_artifact_name \}\}\s+cancel-in-progress: false/);
   }
