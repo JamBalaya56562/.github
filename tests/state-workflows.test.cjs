@@ -734,7 +734,7 @@ test('OIDC Apply keeps the state writer contract and separate scoped tokens', ()
   assert.match(orgToken, /permission-members: write/);
   assert.doesNotMatch(orgToken, /permission-organization-custom-org-roles: write|permission-issues: write|permission-contents: write/);
   const caller = workflow('org-terraform-apply');
-  assert.match(caller, /module: github-org\n      require_no_changes: true/);
+  assert.match(caller, /module: github-org\n      require_no_changes: false/);
   assert.doesNotMatch(caller, /TF_TOKEN_GITHUB|private-key:|pull_request_target:/);
   assert.match(stepBlock(oidcApply, 'Revoke scoped Variables token'), /always\(\)/);
 });

@@ -221,11 +221,15 @@ now uses `require_no_changes: false` for reviewed configuration changes
 on main. The first normal-mode [Apply](https://github.com/aletheia-works/.github/actions/runs/52979878990)
 and its [automatic backup](https://github.com/aletheia-works/.github/actions/runs/52980211171)
 succeeded with no changes and matching encrypted state bytes.
-The reusable also supports the organization module with a fixed caller,
-state target and five-repository scope. The organization caller retains
-the no-change gate for its initial proof. The workflow applies the exact
-encrypted saved Plan, with state
-pointer and pending-marker guards unchanged.
+The organization module uses a fixed caller, state target and
+five-repository scope. Its initial no-change OIDC [Apply](https://github.com/aletheia-works/.github/actions/runs/53046302134)
+and [automatic backup](https://github.com/aletheia-works/.github/actions/runs/53046397115)
+both succeeded, with identical encrypted state bytes. The same merge also
+successfully ran the dotgithub Apply and backup. The organization caller
+now uses `require_no_changes: false` for reviewed configuration changes
+on main. The reusable defaults to the initial no-change gate unless
+explicitly overridden. The workflow applies the exact encrypted saved
+Plan, with state pointer and pending-marker guards unchanged.
 
 The workflow retains encrypted partial state and the pending marker when an
 Apply fails or is interrupted. It never advances the pointer until a

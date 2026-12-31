@@ -22,8 +22,9 @@
 #     -f import_id=aletheia-works
 #
 # Values declared here must match the live UI state at import time;
-# otherwise the first apply will silently overwrite live settings. The
-# `org-terraform-plan` PR comment shows any drift before apply.
+# otherwise the first Apply may reconcile live managed settings. The
+# `org-terraform-plan` PR comment shows drift observed at Plan time;
+# Apply computes a fresh Plan on main and may reconcile later drift.
 
 resource "github_organization_settings" "this" {
   billing_email = var.billing_email

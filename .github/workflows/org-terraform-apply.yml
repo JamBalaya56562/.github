@@ -1,7 +1,7 @@
 name: Org Terraform Apply
 
 # The trusted main entrypoint owns the organization OIDC state writer.
-# Require an unchanged Plan until the initial production proof succeeds.
+# Apply reviewed configuration changes after the initial no-change proof.
 on:
   push:
     branches:
@@ -27,6 +27,6 @@ jobs:
     uses: ./.github/workflows/terraform-apply-oidc.yml
     with:
       module: github-org
-      require_no_changes: true
+      require_no_changes: false
     secrets:
       TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}
