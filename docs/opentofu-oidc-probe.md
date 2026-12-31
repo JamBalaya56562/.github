@@ -128,8 +128,10 @@ After the isolated Variables probe succeeds, register a separate policy
 for the existing Org Terraform State Backup workflow:
 `.github/workflows/org-terraform-state-backup.yml`, branch `main`,
 event `workflow_dispatch`. Its optional `use_oidc` input selects the
-local OIDC-only job instead of the legacy PAT job. The default,
-scheduled and post-apply paths remain unchanged.
+local OIDC-only job instead of the legacy PAT job. The default and
+scheduled paths are unchanged. Post-apply backup uses the legacy PAT
+only after a successful push or manually dispatched Apply on the
+main branch of this repository.
 
 This is a real state backup operation, not a read-only experiment.
 Run only after reviewing the current recorded organization state.
