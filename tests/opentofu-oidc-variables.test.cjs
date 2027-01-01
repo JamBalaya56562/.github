@@ -178,3 +178,30 @@ test('Plan pointer is read-only, checks pending marker, and rejects stale or inv
   }
   await assert.rejects(readPlanPointer({ core: {}, env: { PLAN_OPERATION: '__proto__', VARIABLES_TOKEN: token }, fetch: async () => { throw new Error('Unexpected request'); } }), /Unexpected Plan target/);
 });
+
+test('queued local Plan ignores old vars context and rejects state changes or a concurrent Apply', async () => {
+  const outputs = {};
+  let markerReads = 0, run = '456', raced = false;
+  const core = { setOutput(k,v) { outputs[k]=v; }, info() {} };
+  const read = (expected='', requireExpected=false) => readPlanPointer({
+    core, requireExpected,
+    env: { PLAN_OPERATION: 'plan-github-org', VARIABLES_TOKEN: token, EXPECTED_RUN_ID: expected, LATEST_APPLY_RUN_ID: '123' },
+    fetch: async (url, options) => {
+      assert.equal(options.method, 'GET');
+      if (url.endsWith('_PENDING_APPLY')) {
+        markerReads++;
+        return { status: raced && markerReads % 2 === 0 ? 200 : 404, json: async () => ({}) };
+      }
+      if (url.endsWith('?per_page=1')) return { status: 200, json: async () => ({}) };
+      return { status: 200, json: async () => ({ name: 'LATEST_APPLY_RUN_ID', value: run }) };
+    },
+  });
+  await read();
+  assert.equal(outputs.run_id, '456');
+  await read('456', true);
+  run = '789';
+  await assert.rejects(read('456', true), /changed during plan/);
+  markerReads=0;
+  raced=true;
+  await assert.rejects(read(), /Unresolved apply/);
+});

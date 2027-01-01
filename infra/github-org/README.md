@@ -43,7 +43,7 @@ local Apply callers use `terraform-apply-oidc.yml`.
 | `.github/workflows/terraform-apply.yml` | Reusable PAT-based Apply for consumer repositories |
 | `.github/workflows/terraform-apply-oidc.yml` | Local-only reusable OIDC Apply + auto-filed failure issue |
 | `.github/workflows/terraform-autofix.yml` | Reusable — `tofu fmt -recursive` and pushes fixes back to the PR branch, for a PR from the calling repo or by someone with write access to it |
-| `.github/workflows/org-terraform-plan.yml` | Thin caller for this repo's `infra/github-org/` |
+| `.github/workflows/opentofu-plan.yml` | Local OIDC Plan + sanitized PR comments for both modules |
 | `.github/workflows/org-terraform-apply.yml` | Thin caller for this repo's `infra/github-org/` |
 | `.github/workflows/org-terraform-autofix.yml` | Thin caller — runs `terraform-autofix` against `infra/github-org/` |
 | `.github/workflows/seed-state.yml` | `workflow_dispatch` — one-off state bootstrap / recovery via `tofu import` |
@@ -64,12 +64,14 @@ orchestrates the `tofu` binary — and sharing the workflow logic removes
 - **Concurrency groups** are scoped to the caller repo, so the org
   repo's runs never serialize behind vivarium's. Within a repo, apply,
   seed-state and backup share the group named after the state artifact
-  (`terraform-state`), and each PR's plan runs in its own
-  `terraform-state-plan-<PR number>` group.
+  (`terraform-state`), and the local OIDC Plan runs in the
+  `opentofu-local-plan-<PR number>` group. External callers retain
+  their own `terraform-state-plan-<PR number>` groups.
 - **Secrets** are passed by name: this OIDC Apply uses only
   `TF_STATE_PASSPHRASE`. Consumer repositories still use both secrets for
-  Apply. The existing Plan and seed workflows still use
-  `TF_TOKEN_GITHUB` and `TF_STATE_PASSPHRASE`, and autofix uses only
+  Apply. Local Plan also uses only `TF_STATE_PASSPHRASE` with OIDC.
+  External Plan and seed workflows still use `TF_TOKEN_GITHUB` and
+  `TF_STATE_PASSPHRASE`, and autofix uses only
   `TF_TOKEN_GITHUB`. Legacy callers using
   `secrets: inherit` remain compatible. A same-named secret in the
   apply job's environment takes precedence over repository or
@@ -92,7 +94,7 @@ Pin to a SHA in production-critical repos if that's undesirable.
 
 This module is operated **exclusively from GitHub Actions** — there is
 no local `tofu` workflow. Plan/apply runs are triggered by pushes and
-PRs through `org-terraform-plan.yml` / `org-terraform-apply.yml`, and
+PRs through `opentofu-plan.yml` / `org-terraform-apply.yml`, and
 state-affecting operations (initial bootstrap, post-failure recovery)
 go through the `seed-state.yml` dispatch workflow.
 
@@ -104,10 +106,11 @@ Live Plan and its PR comment run automatically only for a current head
 signed by the active organization Owner who opened the PR, from their own
 fork or this repository. If an autofix or another push changes the head,
 the Owner must sign the new head before live Plan runs again.
-Local Plan runs for each module and PR are queued without cancelling one
-another. Rerun the latest Plan for the current head after an overlapping
-Apply or other change. An older run cannot overwrite a newer published
-result; a publication rejected for that reason points to the latest run.
+Local Plans use the `opentofu-local-plan-<PR number>` queue. Each module
+reads its own live state pointer, checks for pending Apply, and verifies
+the pointer again before publishing. The comment reports sanitized action
+counts, the exact head and the recorded state run. No raw Plan or state is
+published. An older run cannot overwrite a newer OIDC result.
 Always confirm that the Plan job completed and its comment matches the
 current head. Treat cancelled or unpublished results as unverified.
 Dependabot-authored provider bumps receive credential-free validation

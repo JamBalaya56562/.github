@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Operate only on reviewed main configuration and an encrypted copy of
+# Operate only on trusted main or an authorized owner-signed configuration and an encrypted copy of
 # the recorded state. Never print raw plan/state/provider diagnostics.
 export TF_IN_AUTOMATION=true TF_LOG=OFF
 fail() { printf '::error::%s (raw response withheld).\n' "$1"; exit 1; }
@@ -79,3 +79,8 @@ if ! jq -er '
   fail 'Unexpected plan action data'
 fi
 printf 'PASS: Plan completed (exit %s); action counts: %s\n' "$code" "$(cat "$tmp/counts")"
+
+# Outputs contain only the validated action counts and numeric exit code.
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  printf 'exit_code=%s\ncounts=%s\n' "$code" "$(cat "$tmp/counts")" >> "$GITHUB_OUTPUT"
+fi

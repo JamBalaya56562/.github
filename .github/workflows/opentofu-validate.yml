@@ -8,6 +8,10 @@ on:
       - "infra/dotgithub/**"
       - ".github/workflows/opentofu-validate.yml"
       - ".github/workflows/terraform-plan.yml"
+      - ".github/workflows/opentofu-plan.yml"
+      - ".github/scripts/opentofu-oidc-plan.cjs"
+      - ".github/scripts/opentofu-oidc-live-plan.sh"
+      - ".github/scripts/opentofu-oidc-variables.cjs"
   push:
     branches: [main]
     paths:
@@ -15,6 +19,10 @@ on:
       - "infra/dotgithub/**"
       - ".github/workflows/opentofu-validate.yml"
       - ".github/workflows/terraform-plan.yml"
+      - ".github/workflows/opentofu-plan.yml"
+      - ".github/scripts/opentofu-oidc-plan.cjs"
+      - ".github/scripts/opentofu-oidc-live-plan.sh"
+      - ".github/scripts/opentofu-oidc-variables.cjs"
 
 permissions:
   contents: read

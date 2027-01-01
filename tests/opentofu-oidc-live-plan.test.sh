@@ -44,22 +44,31 @@ export PATH="$tmp/bin:$PATH" GH_TOKEN=fixture-token
 TF_STATE_PASSPHRASE="$(printf 'a%.0s' {1..64})"
 export TF_STATE_PASSPHRASE
 export STATE_FILE="$tmp/state.json"
+export GITHUB_OUTPUT="$tmp/outputs"
 printf '%s\n' '{"encryption_version":"v1","encrypted_data":"synthetic","meta":{}}' > "$STATE_FILE"
 for PLAN_OPERATION in plan-github-org plan-dotgithub; do
   export PLAN_OPERATION
   if [[ "$PLAN_OPERATION" == plan-github-org ]]; then export MODULE_DIR=infra/github-org; else export MODULE_DIR=infra/dotgithub; fi
   for SCENARIO in success drift; do
     export SCENARIO
+    : > "$GITHUB_OUTPUT"
     output="$(bash "$script")"
     grep -q 'PASS: Plan completed' <<< "$output"
     if grep -q 'PRIVATE_VALUE\|PRIVATE_DIAGNOSTIC\|fixture-token' <<< "$output"; then exit 1; fi
-    if [[ "$SCENARIO" == drift ]]; then grep -q 'create+delete=1, update=1' <<< "$output"; fi
+    if [[ "$SCENARIO" == drift ]]; then
+      grep -q 'create+delete=1, update=1' <<< "$output"
+      [[ "$(cat "$GITHUB_OUTPUT")" == $'exit_code=2\ncounts=create+delete=1, update=1' ]]
+    else
+      [[ "$(cat "$GITHUB_OUTPUT")" == $'exit_code=0\ncounts=no-op=1' ]]
+    fi
     echo "PASS: $PLAN_OPERATION $SCENARIO"
   done
   for SCENARIO in broad init-failure plan-failure; do
     export SCENARIO
+    : > "$GITHUB_OUTPUT"
     if output="$(bash "$script" 2>&1)"; then echo "Unexpected success: $SCENARIO"; exit 1; fi
     if grep -q 'PRIVATE_DIAGNOSTIC\|PRIVATE_VALUE\|fixture-token' <<< "$output"; then exit 1; fi
+    [[ ! -s "$GITHUB_OUTPUT" ]]
     echo "PASS: $PLAN_OPERATION rejects $SCENARIO"
   done
 done

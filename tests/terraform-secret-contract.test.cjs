@@ -113,7 +113,7 @@ for (const [kind, contract] of Object.entries(contracts)) {
     assert.deepEqual(usedSecrets(yaml), [...contract].sort());
   });
   for (const module of ['dotgithub', 'org']) {
-    if (kind === 'apply') continue;
+    if (kind === 'apply' || kind === 'plan') continue;
     test(module + ' ' + kind + ' passes precisely the declared names', () => {
       const caller = workflow(module + '-terraform-' + kind);
       assert.ok(caller.includes('uses: ./.github/workflows/terraform-' + kind + '.yml'));
@@ -122,6 +122,10 @@ for (const [kind, contract] of Object.entries(contracts)) {
     });
   }
 }
+
+test('local OIDC Plan uses only the state passphrase', () => {
+  assert.deepEqual(usedSecrets(workflow('opentofu-plan')), [passphrase]);
+});
 
 for (const module of ['dotgithub', 'org']) {
   test(module + ' OIDC Apply declares, uses and maps only the state passphrase', () => {

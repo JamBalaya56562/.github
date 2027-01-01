@@ -113,6 +113,8 @@ async function readPlanPointer({ core, env, fetch, requireExpected = false }) {
     throw new Error('Missing or invalid recorded state pointer');
   }
   if (env.EXPECTED_RUN_ID && data.value !== env.EXPECTED_RUN_ID) throw new Error('Recorded state changed during plan; discard result');
+  const latestMarker = await request(fetch, 'GET', variables + '/' + variable + '_PENDING_APPLY', env.VARIABLES_TOKEN, [200, 404]);
+  if (latestMarker.status !== 404) throw new Error('Unresolved apply; refusing to plan');
   core.setOutput('run_id', data.value);
   core.setOutput('artifact', artifact);
   core.setOutput('directory', directory);

@@ -43,7 +43,7 @@ All relevant PRs receive credential-free formatting and validation.
 | File | Purpose |
 |---|---|
 | `.github/workflows/opentofu-validate.yml` | Credential-free formatting and validation for both local modules |
-| `.github/workflows/dotgithub-terraform-plan.yml` | Thin caller — `tofu plan` + PR comment for changes under `infra/dotgithub/` |
+| `.github/workflows/opentofu-plan.yml` | Local OIDC Plan + sanitized PR comments for both modules |
 | `.github/workflows/dotgithub-terraform-apply.yml` | Thin caller — `tofu apply` on push to `main` |
 | `.github/workflows/dotgithub-terraform-autofix.yml` | Thin caller — `tofu fmt -recursive` and pushes fixes back to the PR branch, for a PR from this repo or by someone with write access to it |
 | `.github/workflows/dotgithub-terraform-state-backup.yml` | Thin caller — weekly and post-apply renewal of this module's recorded encrypted state artifact |
@@ -51,8 +51,8 @@ All relevant PRs receive credential-free formatting and validation.
 
 State is shipped as the `terraform-state-dotgithub` artifact and the
 latest run id is tracked in the `LATEST_APPLY_RUN_ID_DOTGITHUB` repo
-variable. The reusable plan/apply/autofix logic itself lives in
-`terraform-plan.yml` / `terraform-apply-oidc.yml` / `terraform-autofix.yml`
+variable. Local Plan and reusable Apply/autofix logic live in
+`opentofu-plan.yml` / `terraform-apply-oidc.yml` / `terraform-autofix.yml`
 — see [`infra/github-org/README.md`](../github-org/README.md#why-reusable-workflows-and-does-opentofu-care)
 for the isolation rationale.
 
@@ -63,10 +63,11 @@ for the isolation rationale.
 Edit the `.tf` files on a branch and open a PR. Credential-free validation
 runs on relevant PRs, while live Plan and its PR comment require the
 active organization Owner who opened the PR to sign its current head.
-Local Plan runs for each module and PR are queued without cancelling one
-another. Rerun the latest Plan for the current head after an overlapping
-Apply or other change. An older run cannot overwrite a newer published
-result; a publication rejected for that reason points to the latest run.
+Local Plans use the `opentofu-local-plan-<PR number>` queue. Each module
+reads its own live state pointer, checks for pending Apply, and verifies
+the pointer again before publishing. The comment reports sanitized action
+counts, the exact head and the recorded state run. No raw Plan or state is
+published. An older run cannot overwrite a newer OIDC result.
 Always confirm that the Plan job completed and its comment matches the
 current head. Treat cancelled or unpublished results as unverified.
 Merging to `main` triggers `tofu apply` automatically.

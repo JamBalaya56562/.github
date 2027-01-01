@@ -1,0 +1,212 @@
+name: OpenTofu Plan (OIDC)
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+    paths:
+      - 'infra/github-org/**'
+      - 'infra/dotgithub/**'
+      - '.github/workflows/opentofu-plan.yml'
+      - '.github/workflows/org-terraform-apply.yml'
+      - '.github/workflows/dotgithub-terraform-apply.yml'
+      - '.github/workflows/terraform-apply-oidc.yml'
+      - '.github/scripts/opentofu-oidc-apply.sh'
+      - '.github/scripts/opentofu-oidc-variables.cjs'
+      - '.github/scripts/opentofu-oidc-live-plan.sh'
+      - '.github/scripts/opentofu-oidc-plan.cjs'
+
+permissions: {}
+
+# Serialize attempts for the same PR. Each module reads its own pointer;
+# neither Plan shares the state-writer concurrency group.
+concurrency:
+  group: opentofu-local-plan-${{ github.event.pull_request.number }}
+  queue: max
+
+jobs:
+  plan:
+    if: github.repository == 'aletheia-works/.github'
+    name: Plan (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [github-org, dotgithub]
+    steps:
+      - name: Checkout trusted base
+        id: trusted
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+
+      # Only the trusted workflow can mint this narrow token before the
+      # owner gate. No proposed code is checked out or executed here.
+      - name: Mint membership read token
+        id: members
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          owner: aletheia-works
+          repositories: .github
+          permission-members: read
+          permission-contents: read
+          permission-pull-requests: read
+
+      - name: Authorize signed owner head
+        id: owner
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ steps.members.outputs.token }}
+          script: |
+            await require('./trusted/.github/scripts/opentofu-oidc-plan.cjs').authorize({ github, context, core, env: process.env });
+
+      - name: Setup OpenTofu
+        if: steps.owner.outputs.allowed == 'true'
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: latest
+          tofu_wrapper: false
+
+      - name: Recheck signed owner head
+        if: steps.owner.outputs.allowed == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          EXPECTED_SIGNER: ${{ steps.owner.outputs.signer }}
+        with:
+          github-token: ${{ steps.members.outputs.token }}
+          script: |
+            await require('./trusted/.github/scripts/opentofu-oidc-plan.cjs').authorize({ github, context, core, env: process.env });
+
+      - name: Checkout exact authorized head
+        if: steps.owner.outputs.allowed == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: proposed
+          allow-unsafe-pr-checkout: true
+          persist-credentials: false
+
+      - name: Verify exact authorized checkout
+        if: steps.owner.outputs.allowed == 'true'
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git -C proposed rev-parse HEAD)" = "$EXPECTED_HEAD"
+
+      - name: Mint Variables read-only token
+        if: steps.owner.outputs.allowed == 'true'
+        id: variables
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CLIENT_ID: ${{ vars.BOT_CLIENT_ID }}
+        with:
+          script: |
+            await require('./trusted/.github/scripts/opentofu-oidc-variables.cjs').mintVariablesToken({ core, env: process.env, fetch, access: 'read' });
+
+      - name: Resolve recorded state
+        if: steps.owner.outputs.allowed == 'true'
+        id: state
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PLAN_OPERATION: plan-${{ matrix.module }}
+          VARIABLES_TOKEN: ${{ steps.variables.outputs.token }}
+        with:
+          script: |
+            await require('./trusted/.github/scripts/opentofu-oidc-variables.cjs').readPlanPointer({ core, env: process.env, fetch });
+
+      - name: Download encrypted recorded state
+        if: steps.owner.outputs.allowed == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ steps.state.outputs.artifact }}
+          path: ${{ runner.temp }}/opentofu-state-plan
+          run-id: ${{ steps.state.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Same scope as the proven production-state Plan probe. The GitHub
+      # API requires write-level Administration for certain GET requests.
+      - name: Mint organization Plan token
+        if: steps.owner.outputs.allowed == 'true' && matrix.module == 'github-org'
+        id: org_app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          owner: aletheia-works
+          repositories: .github,coi-serviceworker,formicarium,paludarium,vivarium
+          permission-organization-administration: write
+          permission-members: read
+          permission-organization-custom-org-roles: read
+          permission-administration: read
+          permission-actions: read
+
+      - name: Mint dotgithub Plan token
+        if: steps.owner.outputs.allowed == 'true' && matrix.module == 'dotgithub'
+        id: dotgithub_app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          owner: aletheia-works
+          repositories: .github
+          permission-administration: write
+          permission-actions: read
+          permission-issues: read
+          permission-contents: read
+
+      - name: Plan authorized configuration
+        if: steps.owner.outputs.allowed == 'true'
+        id: compute
+        working-directory: proposed
+        env:
+          PLAN_OPERATION: plan-${{ matrix.module }}
+          MODULE_DIR: ${{ steps.state.outputs.directory }}
+          STATE_FILE: ${{ runner.temp }}/opentofu-state-plan/terraform.tfstate
+          GH_TOKEN: ${{ steps.org_app.outputs.token || steps.dotgithub_app.outputs.token }}
+          TF_STATE_PASSPHRASE: ${{ secrets.TF_STATE_PASSPHRASE }}
+        run: bash ../trusted/.github/scripts/opentofu-oidc-live-plan.sh
+
+      - name: Verify signed owner and recorded state before publication
+        if: steps.owner.outputs.allowed == 'true'
+        id: freshness
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          EXPECTED_SIGNER: ${{ steps.owner.outputs.signer }}
+          PLAN_OPERATION: plan-${{ matrix.module }}
+          VARIABLES_TOKEN: ${{ steps.variables.outputs.token }}
+          EXPECTED_RUN_ID: ${{ steps.state.outputs.run_id }}
+        with:
+          github-token: ${{ steps.members.outputs.token }}
+          script: |
+            await require('./trusted/.github/scripts/opentofu-oidc-plan.cjs').authorize({ github, context, core, env: process.env });
+            await require('./trusted/.github/scripts/opentofu-oidc-variables.cjs').readPlanPointer({ core, env: process.env, fetch, requireExpected: true });
+
+      - name: Publish sanitized Plan result
+        if: "!cancelled() && steps.trusted.outcome == 'success'"
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PLAN_MODULE: ${{ matrix.module }}
+          AUTHORIZED: ${{ steps.owner.outputs.allowed }}
+          PLAN_OUTCOME: ${{ steps.compute.outcome }}
+          FRESHNESS: ${{ steps.freshness.outcome }}
+          PLAN_EXIT_CODE: ${{ steps.compute.outputs.exit_code }}
+          PLAN_COUNTS: ${{ steps.compute.outputs.counts }}
+          SOURCE_RUN_ID: ${{ steps.state.outputs.run_id }}
+        with:
+          script: |
+            await require('./trusted/.github/scripts/opentofu-oidc-plan.cjs').publish({ github, context, core, env: process.env });
+
+      - name: Revoke Variables read-only token
+        if: always() && steps.variables.outputs.token != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          VARIABLES_TOKEN: ${{ steps.variables.outputs.token }}
+        with:
+          script: |
+            await require('./trusted/.github/scripts/opentofu-oidc-variables.cjs').revokeVariablesToken({ core, token: process.env.VARIABLES_TOKEN, fetch });

@@ -330,7 +330,7 @@ test('workflow ordering and state-publication gates fail closed', () => {
   assert.match(lost, /PENDING_APPLY: \$\{\{ steps\.pending_guard\.outputs\.pending \}\}/);
   assert.match(lost, /if \[ "\$PENDING_APPLY" = true \]; then[\s\S]*?Reconcile the marker first[\s\S]*?exit 1\n +fi/);
   assert.match(apply, /contains\(fromJSON\('\["success", "failure", "cancelled"\]'\), steps\.mark_pending\.outcome\) && steps\.clear_pending\.outcome != 'success'/);
-  for (const name of ['terraform-plan', 'org-terraform-plan', 'dotgithub-terraform-plan']) {
+  for (const name of ['terraform-plan', 'opentofu-plan']) {
     assert.equal(workflow('test-state-workflows').split('".github/workflows/' + name + '.yml"').length - 1, 2);
   }
   assert.match(apply, /steps\.artifact_guard\.outputs\.artifact_exists != 'true'/);
@@ -537,7 +537,7 @@ test('both PR Plans cover every automatic Apply trigger', () => {
   const paths = yaml => [...yaml.matchAll(/^      - '([^']+)'$/gm)].map(m => m[1]);
   for (const module of ['dotgithub', 'org']) {
     const caller = workflow(module + '-terraform-apply');
-    const planCaller = workflow(module + '-terraform-plan');
+    const planCaller = workflow('opentofu-plan');
     for (const path of paths(caller)) {
       if (path !== 'main') assert.ok(paths(planCaller).includes(path), path);
     }
@@ -948,12 +948,10 @@ test('local live Plan also accepts an owner-signed branch of this repository', a
 });
 
 test('Plan retargeting and bot-authored PRs keep the local authorization boundary', () => {
-  for (const name of ['org-terraform-plan', 'dotgithub-terraform-plan']) {
-    const caller = workflow(name);
-    assert.match(caller, /branches: \[main\]/);
-    assert.match(caller, /types: \[opened, synchronize, reopened, edited\]/);
-    assert.match(caller, /concurrency:\n  group: (?:org|dotgithub)-local-plan-\$\{\{ github\.event\.pull_request\.number \}\}\n  queue: max\n/);
-  }
+  const caller = workflow('opentofu-plan');
+  assert.match(caller, /branches: \[main\]/);
+  assert.match(caller, /types: \[opened, synchronize, reopened, edited\]/);
+  assert.match(caller, /concurrency:\n  group: opentofu-local-plan-\$\{\{ github\.event\.pull_request\.number \}\}\n  queue: max\n/);
   assert.match(stepBlock(plan, 'Skip bot-authored local PR'), /github\.repository == 'aletheia-works\/\.github' && github\.event\.pull_request\.user\.type == 'Bot'/);
   assert.match(plan, /timeout-minutes: \$\{\{ github\.repository == 'aletheia-works\/\.github' && 5 \|\| 360 \}\}/);
   assert.match(stepBlock(plan, 'Authorize signed owner head'), /user.type != 'Bot'/);
