@@ -27,13 +27,15 @@ case "$1" in
   plan)
     [[ "$*" == *-detailed-exitcode* ]]
     if [[ "${SCENARIO:-}" == plan-failure ]]; then echo PRIVATE_DIAGNOSTIC; exit 1; fi
-    if [[ "${SCENARIO:-}" == drift ]]; then exit 2; fi
+    if [[ "${SCENARIO:-}" == drift || "${SCENARIO:-}" == forget ]]; then exit 2; fi
     ;;
   show)
     if [[ "${SCENARIO:-}" == drift ]]; then
-      printf '%s\n' '{"resource_changes":[{"change":{"actions":["create","delete"],"before":"PRIVATE_VALUE"}},{"change":{"actions":["update"]}}]}'
+      printf '%s\n' '{"resource_changes":[{"type":"github_repository","name":"one","address":"github_repository.one[\"PRIVATE_INDEX\"]","change":{"actions":["create","delete"],"before":"PRIVATE_VALUE"}},{"type":"restapi_object","name":"policy","change":{"actions":["update"]}}]}'
+    elif [[ "${SCENARIO:-}" == forget ]]; then
+      printf '%s\n' '{"resource_changes":[{"type":"github_repository","name":"one","change":{"actions":["forget"],"before":"PRIVATE_VALUE"}}]}'
     else
-      printf '%s\n' '{"resource_changes":[{"change":{"actions":["no-op"],"before":"PRIVATE_VALUE"}}]}'
+      printf '%s\n' '{"resource_changes":[{"type":"github_repository","name":"one","change":{"actions":["no-op"],"before":"PRIVATE_VALUE"}}]}'
     fi
     ;;
   *) exit 99 ;;
@@ -49,7 +51,7 @@ printf '%s\n' '{"encryption_version":"v1","encrypted_data":"synthetic","meta":{}
 for PLAN_OPERATION in plan-github-org plan-dotgithub; do
   export PLAN_OPERATION
   if [[ "$PLAN_OPERATION" == plan-github-org ]]; then export MODULE_DIR=infra/github-org; else export MODULE_DIR=infra/dotgithub; fi
-  for SCENARIO in success drift; do
+  for SCENARIO in success drift forget; do
     export SCENARIO
     : > "$GITHUB_OUTPUT"
     output="$(bash "$script")"
@@ -57,9 +59,11 @@ for PLAN_OPERATION in plan-github-org plan-dotgithub; do
     if grep -q 'PRIVATE_VALUE\|PRIVATE_DIAGNOSTIC\|fixture-token' <<< "$output"; then exit 1; fi
     if [[ "$SCENARIO" == drift ]]; then
       grep -q 'create+delete=1, update=1' <<< "$output"
-      [[ "$(cat "$GITHUB_OUTPUT")" == $'exit_code=2\ncounts=create+delete=1, update=1' ]]
+      [[ "$(cat "$GITHUB_OUTPUT")" == $'exit_code=2\ncounts=create+delete=1, update=1\ndetails=github_repository.one create+delete=1; restapi_object.policy update=1' ]]
+    elif [[ "$SCENARIO" == forget ]]; then
+      [[ "$(cat "$GITHUB_OUTPUT")" == $'exit_code=2\ncounts=forget=1\ndetails=github_repository.one forget=1' ]]
     else
-      [[ "$(cat "$GITHUB_OUTPUT")" == $'exit_code=0\ncounts=no-op=1' ]]
+      [[ "$(cat "$GITHUB_OUTPUT")" == $'exit_code=0\ncounts=no-op=1\ndetails=' ]]
     fi
     echo "PASS: $PLAN_OPERATION $SCENARIO"
   done

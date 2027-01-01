@@ -109,10 +109,12 @@ the Owner must sign the new head before live Plan runs again.
 Local Plans use the `opentofu-local-plan-<PR number>` queue. Each module
 reads its own live state pointer, checks for pending Apply, and verifies
 the pointer again before publishing. The comment reports sanitized action
-counts, the exact head and the recorded state run. No raw Plan or state is
-published. An older run cannot overwrite a newer OIDC result.
-Always confirm that the Plan job completed and its comment matches the
-current head. Treat cancelled or unpublished results as unverified.
+counts and changed static resource declarations (without instance keys),
+the exact head, state run and producing run attempt. No raw Plan or state
+is published. An older run cannot overwrite a newer OIDC result.
+Verify that the latest module Plan job succeeded and the comment matches
+its head, run and attempt. A dead, failed or cancelled job can leave an
+older comment behind; never treat that comment as current evidence.
 Dependabot-authored provider bumps receive credential-free validation
 only. If a live Plan is needed, open an Owner-signed replacement PR
 before allowing the bot PR to merge. Merging to `main` triggers
@@ -284,8 +286,11 @@ recovery import fails, stop and reconcile again before continuing.
 After recovery, the active organization Owner must open a temporary
 verification PR from current main with an Owner-signed head and a
 documentation-only change under this module's directory (leave the
-OpenTofu configuration unchanged). Review the resulting Actions
-plan for only expected remaining changes, not necessarily zero changes.
+OpenTofu configuration unchanged). Review the resulting Actions Plan's
+sanitized declaration labels and action counts for expected remaining
+changes. If the exact instances or changed attributes cannot be verified
+by private inspection of live GitHub settings, stop: arrange a separately
+reviewed confidential recovery check before re-enabling Apply.
 Record the complete planned head shown in its PR plan comment. Before
 closing the temporary PR, check that it matches the current head using
 `gh pr view <PR> --json headRefOid --jq .headRefOid`. In a git checkout
@@ -295,10 +300,10 @@ with origin pointing to this repository, run `git fetch origin main:refs/remotes
 `git merge-base origin/main FETCH_HEAD`; it must equal current
 `git rev-parse origin/main`. Stop on a mismatch or failed plan and
 repeat verification from current main after any reviewed correction.
-Do not merge this verification PR. The regular plan workflow publishes
-its output in the public PR and Actions logs; if confidential plan output
-is needed, stop and arrange a separately reviewed private recovery route
-rather than expose it. Do not run a local plan or apply. If the result is
+Do not merge this verification PR. The local OIDC Plan publishes only
+sanitized declarations and counts, never raw values or instance keys.
+If that evidence is insufficient, stop and arrange a separately reviewed
+private recovery route rather than expose confidential Plan output. Do not run a local plan or apply. If the result is
 unexpected, stale, or the plan workflow cannot start, stop and
 investigate. If the organization Actions event policy allowing
 `pull_request_target` is missing, an owner must restore the intended
@@ -325,8 +330,9 @@ after confirming reconciliation and successful backup renewal.
 Preserve all available artifacts; recover the passphrase or use a reviewed
 migration rather than discarding state because its key is unavailable.
 
-The plan workflow requires the `TF_TOKEN_GITHUB` secret to read repository
-variables in addition to the provider's API permissions. It does not write state.
+Local Plan uses OIDC with a scoped Variables read token and separate
+provider token plus `TF_STATE_PASSPHRASE`. It requires an existing encrypted
+state pointer (seed it first if absent) and never writes state.
 
 ## File layout
 

@@ -2,8 +2,8 @@
 #
 # Authentication:
 # - Reads a GitHub token from GITHUB_TOKEN.
-# - This module is operated exclusively from GitHub Actions. Apply uses
-#   an OIDC GitHub App installation token; Plan and seed-state still use
+# - This module is operated exclusively from GitHub Actions. Plan and Apply
+#   use OIDC GitHub App installation tokens; seed-state still uses
 #   secrets.TF_TOKEN_GITHUB.
 
 provider "github" {

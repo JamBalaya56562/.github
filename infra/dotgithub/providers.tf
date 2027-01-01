@@ -1,10 +1,10 @@
 # GitHub provider configuration.
 #
 # Authentication:
-# - Reads a Personal Access Token from GITHUB_TOKEN.
-# - This module is operated exclusively from GitHub Actions; CI injects
-#   secrets.TF_TOKEN_GITHUB as GITHUB_TOKEN for plan/apply and
-#   seed-state runs.
+# - Reads a GitHub token from GITHUB_TOKEN.
+# - This module is operated exclusively from GitHub Actions. Plan and Apply
+#   use OIDC GitHub App installation tokens; seed-state still uses
+#   secrets.TF_TOKEN_GITHUB.
 
 provider "github" {
   owner = var.github_owner

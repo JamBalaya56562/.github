@@ -13,7 +13,7 @@ function eventFor(context, env) {
       context.eventName !== 'pull_request_target' || context.ref !== 'refs/heads/main' ||
       env.GITHUB_WORKFLOW_REF !== caller || event?.base?.repo?.full_name !== repository ||
       event.base.ref !== 'main' || !Number.isSafeInteger(event.number) || event.number < 1 ||
-      !sha.test(event.head?.sha ?? '') || !event.head?.repo?.full_name) {
+      !sha.test(event.head?.sha ?? '')) {
     throw new Error('OIDC Plan requires the trusted main PR entrypoint');
   }
   return event;
@@ -33,7 +33,7 @@ async function authorize({ github, context, core, env }) {
     core.setOutput('allowed', 'false');
   };
   const pr = await current(github, context, event);
-  if (!pr || pr.user?.type === 'Bot') return skip('PR changed, closed or bot-authored');
+  if (!pr?.head?.repo || pr.user?.type === 'Bot') return skip('PR changed, closed or bot-authored');
   const result = await github.graphql('query($owner:String!,$repo:String!,$number:Int!) {' +
       'repository(owner:$owner,name:$repo) { pullRequest(number:$number) {' +
       'headRefOid headRepository { nameWithOwner } commits(last:1) { nodes { commit { oid signature { isValid state signer { login } } } } } } } }',
@@ -64,7 +64,9 @@ async function authorize({ github, context, core, env }) {
 
 const heading = module => '## OpenTofu OIDC Plan (infra/' + module + ')';
 const oidcMarker = /(?:^|\n)<!-- tofu-oidc-plan:(github-org|dotgithub):([0-9a-f]{40}):([1-9][0-9]*):([1-9][0-9]*) -->(?=\n|$)/g;
-const countsPattern = /^(?:(?:no-op|read|create|update|delete|create\+delete|delete\+create)=[0-9]+)(?:, (?:no-op|read|create|update|delete|create\+delete|delete\+create)=[0-9]+)*$/;
+const countsPattern = /^(?:(?:no-op|read|create|update|delete|forget|create\+delete|delete\+create|create\+forget|forget\+create)=[0-9]+)(?:, (?:no-op|read|create|update|delete|forget|create\+delete|delete\+create|create\+forget|forget\+create)=[0-9]+)*$/;
+
+const detailPattern = /^(?:data\.)?[A-Za-z_][A-Za-z0-9_-]*\.[A-Za-z_][A-Za-z0-9_-]* (?:import\+)?(?:no-op|read|create|update|delete|forget|create\+delete|delete\+create|create\+forget|forget\+create)=[1-9][0-9]*$/;
 
 function commentForModule(comment, module) {
   if (comment.user?.login !== 'github-actions[bot]') return null;
@@ -97,23 +99,27 @@ async function publish({ github, context, core, env }) {
     throw new Error('This Plan result was superseded by a newer run; inspect the latest current-head Plan');
   }
   const ready = env.AUTHORIZED === 'true' && env.PLAN_OUTCOME === 'success' && env.FRESHNESS === 'success';
-  if (!ready && matches.length === 0) return;
+  if (!ready && matches.length === 0 && env.AUTHORIZED === 'false') return;
   let result;
   if (ready) {
     if (!['0', '2'].includes(env.PLAN_EXIT_CODE) || !number.test(env.SOURCE_RUN_ID ?? '') ||
-        typeof env.PLAN_COUNTS !== 'string' || (env.PLAN_COUNTS && !countsPattern.test(env.PLAN_COUNTS))) {
+        typeof env.PLAN_COUNTS !== 'string' || (env.PLAN_COUNTS && !countsPattern.test(env.PLAN_COUNTS)) ||
+        typeof env.PLAN_DETAILS !== 'string' || env.PLAN_DETAILS.length > 20000 ||
+        (env.PLAN_DETAILS && !env.PLAN_DETAILS.split('; ').every(item => detailPattern.test(item)))) {
       throw new Error('Invalid sanitized Plan result');
     }
     result = [env.PLAN_EXIT_CODE === '0' ? '**No changes.**' : '**Changes detected.**',
       'Action counts: ' + (env.PLAN_COUNTS || 'none'),
       'Recorded state run: ' + env.SOURCE_RUN_ID];
+    if (env.PLAN_DETAILS) result.push('', 'Changed declarations (instance keys omitted):',
+      ...env.PLAN_DETAILS.split('; ').map(item => '- `' + item + '`'));
   } else {
     result = ['**Live Plan unavailable for this head.**',
       env.AUTHORIZED === 'false' ? 'The current head did not pass the owner-signature gate.' : 'The Plan or state freshness check did not complete successfully.',
       'Credential-free validation does not compute a live infrastructure Plan.'];
   }
   const body = [heading(module), '', ...result, '', 'Planned head: ' + event.head.sha,
-    'Run: https://github.com/' + repository + '/actions/runs/' + context.runId,
+    'Run: https://github.com/' + repository + '/actions/runs/' + context.runId + ' (attempt ' + attempt + ')',
     '<!-- tofu-oidc-plan:' + module + ':' + event.head.sha + ':' + run + ':' + attempt + ' -->', ''].join('\n');
   if (!(await current(github, context, event))) return;
   if (matches.length) {

@@ -197,6 +197,7 @@ jobs:
           FRESHNESS: ${{ steps.freshness.outcome }}
           PLAN_EXIT_CODE: ${{ steps.compute.outputs.exit_code }}
           PLAN_COUNTS: ${{ steps.compute.outputs.counts }}
+          PLAN_DETAILS: ${{ steps.compute.outputs.details }}
           SOURCE_RUN_ID: ${{ steps.state.outputs.run_id }}
         with:
           script: |
