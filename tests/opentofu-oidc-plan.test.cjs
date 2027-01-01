@@ -114,9 +114,10 @@ test('sanitized Plan is bound to exact head and source state, replacing only kno
   assert.equal(f.writes.length, 3);
 });
 
-test('denied Plan stays quiet; first authorized failure is explicitly unavailable', async () => {
+test('denied or errored authorization stays quiet; first authorized failure is explicitly unavailable', async () => {
   const f = fixture();
   await f.publish({ AUTHORIZED: 'false' });
+  await f.publish({ AUTHORIZED: '' });
   assert.equal(f.writes.length, 0);
   await f.publish({ PLAN_OUTCOME: 'failure' });
   assert.match(f.writes[0].body, /Live Plan unavailable/);
@@ -127,6 +128,10 @@ test('denied Plan stays quiet; first authorized failure is explicitly unavailabl
   await f.publish({ PLAN_MODULE: 'dotgithub', PLAN_EXIT_CODE: '2', PLAN_COUNTS: 'forget=1', PLAN_DETAILS: 'github_repository.x forget=1' });
   assert.match(f.writes[1].body, /infra\/dotgithub/);
   assert.match(f.writes[1].body, /forget=1/);
+  assert.match(f.writes[1].body, /module paths and instance keys omitted/);
+  await f.publish({ AUTHORIZED: '', GITHUB_RUN_NUMBER: '13' });
+  assert.match(f.writes[2].body, /did not pass or complete the owner-signature gate/);
+  assert.doesNotMatch(f.writes[2].body, /No changes/);
 });
 
 test('production Plan uses scoped OIDC tokens, live state and trusted helper files, never PAT or raw Plan artifact', () => {

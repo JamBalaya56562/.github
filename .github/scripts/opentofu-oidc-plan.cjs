@@ -99,7 +99,7 @@ async function publish({ github, context, core, env }) {
     throw new Error('This Plan result was superseded by a newer run; inspect the latest current-head Plan');
   }
   const ready = env.AUTHORIZED === 'true' && env.PLAN_OUTCOME === 'success' && env.FRESHNESS === 'success';
-  if (!ready && matches.length === 0 && env.AUTHORIZED === 'false') return;
+  if (!ready && matches.length === 0 && env.AUTHORIZED !== 'true') return;
   let result;
   if (ready) {
     if (!['0', '2'].includes(env.PLAN_EXIT_CODE) || !number.test(env.SOURCE_RUN_ID ?? '') ||
@@ -111,11 +111,11 @@ async function publish({ github, context, core, env }) {
     result = [env.PLAN_EXIT_CODE === '0' ? '**No changes.**' : '**Changes detected.**',
       'Action counts: ' + (env.PLAN_COUNTS || 'none'),
       'Recorded state run: ' + env.SOURCE_RUN_ID];
-    if (env.PLAN_DETAILS) result.push('', 'Changed declarations (instance keys omitted):',
+    if (env.PLAN_DETAILS) result.push('', 'Changed declarations (module paths and instance keys omitted):',
       ...env.PLAN_DETAILS.split('; ').map(item => '- `' + item + '`'));
   } else {
     result = ['**Live Plan unavailable for this head.**',
-      env.AUTHORIZED === 'false' ? 'The current head did not pass the owner-signature gate.' : 'The Plan or state freshness check did not complete successfully.',
+      env.AUTHORIZED !== 'true' ? 'The current head did not pass or complete the owner-signature gate.' : 'The Plan or state freshness check did not complete successfully.',
       'Credential-free validation does not compute a live infrastructure Plan.'];
   }
   const body = [heading(module), '', ...result, '', 'Planned head: ' + event.head.sha,
