@@ -1,0 +1,55 @@
+name: OpenTofu Validate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+    paths:
+      - "infra/github-org/**"
+      - "infra/dotgithub/**"
+      - ".github/workflows/opentofu-validate.yml"
+      - ".github/workflows/terraform-plan.yml"
+  push:
+    branches: [main]
+    paths:
+      - "infra/github-org/**"
+      - "infra/dotgithub/**"
+      - ".github/workflows/opentofu-validate.yml"
+      - ".github/workflows/terraform-plan.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opentofu-validate-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [github-org, dotgithub]
+    defaults:
+      run:
+        working-directory: infra/${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: latest
+          tofu_wrapper: false
+      - name: Check formatting
+        id: fmt
+        run: tofu fmt -check -recursive
+      - name: Initialize without backend
+        id: init
+        if: ${{ !cancelled() && (success() || steps.fmt.outcome == 'failure') }}
+        run: tofu init -backend=false -input=false -lockfile=readonly
+      - name: Validate configuration
+        if: ${{ !cancelled() && steps.init.outcome == 'success' }}
+        run: tofu validate -no-color

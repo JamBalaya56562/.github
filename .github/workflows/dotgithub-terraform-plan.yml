@@ -7,9 +7,10 @@ name: Dotgithub Terraform Plan
 # state.
 
 on:
-  # `pull_request_target` so fork PRs see plan output too — see
-  # org-terraform-plan.yml for the full rationale and security note.
+  # The trusted base workflow authorizes the exact owner-signed PR head.
   pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
     paths:
       - 'infra/dotgithub/**'
       - '.github/workflows/terraform-plan.yml'
@@ -18,6 +19,10 @@ on:
       - '.github/workflows/terraform-apply-oidc.yml'
       - '.github/scripts/opentofu-oidc-apply.sh'
       - '.github/scripts/opentofu-oidc-variables.cjs'
+
+concurrency:
+  group: dotgithub-local-plan-${{ github.event.pull_request.number }}
+  queue: max
 
 permissions:
   contents: read

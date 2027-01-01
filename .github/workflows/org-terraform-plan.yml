@@ -6,13 +6,11 @@ name: Org Terraform Plan
 # other org repos can reuse it.
 
 on:
-  # Use `pull_request_target` so fork PRs see plan output too — without
-  # it, `pull_request` from a fork strips secrets (TF_TOKEN_GITHUB) and
-  # gives a read-only GITHUB_TOKEN, leaving plan unable to authenticate
-  # or comment back. The reusable workflow checks out the PR's head SHA
-  # explicitly so the diff is what's planned. See the security note in
-  # terraform-plan.yml's checkout step.
+  # The trusted base workflow authorizes the exact owner-signed PR head
+  # before any credentials can reach its configuration.
   pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
     paths:
       - 'infra/github-org/**'
       - '.github/workflows/terraform-plan.yml'
@@ -21,6 +19,10 @@ on:
       - '.github/workflows/terraform-apply-oidc.yml'
       - '.github/scripts/opentofu-oidc-apply.sh'
       - '.github/scripts/opentofu-oidc-variables.cjs'
+
+concurrency:
+  group: org-local-plan-${{ github.event.pull_request.number }}
+  queue: max
 
 permissions:
   contents: read

@@ -38,36 +38,99 @@ on:
         description: "Passphrase for encrypted OpenTofu state."
         required: false
 
-permissions:
-  contents: read
-  pull-requests: write
-  actions: read
+permissions: {}
 
 # Plan only reads the state, so it stays out of the group apply, seed
 # and backup share: GitHub keeps one pending run per group, and a plan
-# queued there would cancel an apply already waiting its turn. A newer
-# plan for the same PR supersedes the older one. If it encounters an
+# queued there would cancel an apply already waiting its turn. Local callers
+# serialize all attempts without cancellation; external callers retain
+# their existing newest-run cancellation behavior. If it encounters an
 # active or unresolved apply marker at its initial guard, it stops;
-# retry once the active apply has finished and its marker is cleared.
+# rerun the newest Plan for that module and current PR head once the
+# active apply has finished and its marker is cleared.
 # A plan can still overlap an apply before its marker is created or
 # read a queued run-ID value from before a completed apply. Re-run after
 # any overlapping apply finishes; the guard does not guarantee freshness.
 concurrency:
-  group: ${{ inputs.state_artifact_name }}-plan-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ inputs.state_artifact_name }}-plan-${{ github.repository == 'aletheia-works/.github' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # Callers trigger on `pull_request_target`, which passes sensitive
-  # credentials while it runs the PR's own configuration, and `tofu plan`
-  # can execute code from that configuration. Plan therefore runs only for
-  # a PR opened from this repository or by someone with write access to it.
+  # Local organization state is privileged: validate the exact current PR
+  # head and its verified active organization-owner signature using only
+  # trusted base workflow code. External callers keep their existing contract
+  # until migrated separately. No PR code is checked out in authorization.
   authorize:
     name: Authorize the plan
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.repository == 'aletheia-works/.github' && 5 || 360 }}
+    permissions:
+      contents: read
     outputs:
-      allowed: ${{ steps.check.outputs.allowed }}
+      allowed: ${{ steps.owner.outputs.allowed || steps.bot.outputs.allowed || steps.check.outputs.allowed }}
+      signer: ${{ steps.owner.outputs.signer }}
     steps:
+      - name: Skip bot-authored local PR
+        id: bot
+        if: github.repository == 'aletheia-works/.github' && github.event.pull_request.user.type == 'Bot'
+        run: echo 'allowed=false' >> "$GITHUB_OUTPUT"
+
+      - name: Authorize signed owner head
+        id: owner
+        if: github.repository == 'aletheia-works/.github' && github.event.pull_request.user.type != 'Bot'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ secrets.TF_TOKEN_GITHUB }}
+          script: |
+            const repo = context.repo;
+            const event = context.payload.pull_request;
+            const callers = ['org-terraform-plan', 'dotgithub-terraform-plan'].map(name =>
+              'aletheia-works/.github/.github/workflows/' + name + '.yml@refs/heads/main');
+            if (repo.owner !== 'aletheia-works' || repo.repo !== '.github' ||
+                context.eventName !== 'pull_request_target' || context.ref !== 'refs/heads/main' ||
+                !callers.includes(process.env.GITHUB_WORKFLOW_REF) ||
+                event?.base?.repo?.full_name !== 'aletheia-works/.github' || event.base.ref !== 'main' ||
+                !Number.isSafeInteger(event.number) || event.number < 1 ||
+                !/^[0-9a-f]{40}$/.test(event.head?.sha ?? '')) {
+              throw new Error('Local Plan requires the trusted main PR entrypoint');
+            }
+            const skip = (reason = 'the PR head is not signed by its active organization-owner author') => {
+              core.notice('Skipping live Plan: ' + reason + '. Credential-free validation remains available.');
+              core.setOutput('allowed', 'false');
+            };
+            const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: event.number });
+            if (pr.state !== 'open' || pr.base?.ref !== 'main' ||
+                pr.base?.repo?.full_name !== 'aletheia-works/.github' ||
+                pr.head?.sha !== event.head.sha || !pr.head.repo ||
+                pr.head.repo.full_name !== event.head.repo?.full_name) return skip('the PR is closed or its head, base, or repository changed');
+            const result = await github.graphql(`query($owner:String!,$repo:String!,$number:Int!) {
+              repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
+                headRefOid headRepository { nameWithOwner }
+                commits(last:1) { nodes { commit { oid signature { isValid state signer { login } } } } }
+              } }
+            }`, { owner: repo.owner, repo: repo.repo, number: event.number });
+            const signed = result.repository?.pullRequest;
+            const commit = signed?.commits?.nodes?.[0]?.commit;
+            const signer = commit?.signature?.signer?.login;
+            const same = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
+            if (signed?.headRefOid !== event.head.sha || signed.headRepository?.nameWithOwner !== pr.head.repo.full_name ||
+                signed.commits?.nodes?.length !== 1 || commit?.oid !== event.head.sha ||
+                commit.signature?.isValid !== true || commit.signature.state !== 'VALID' ||
+                !same(signer, pr.user?.login) ||
+                !(pr.head.repo.full_name === 'aletheia-works/.github' || same(signer, pr.head.repo.owner?.login))) return skip();
+            let member;
+            try {
+              ({ data: member } = await github.rest.orgs.getMembershipForUser({ org: repo.owner, username: signer }));
+            } catch (error) {
+              if (error.status === 404) return skip();
+              throw error;
+            }
+            if (member.state !== 'active' || member.role !== 'admin' || !same(member.user?.login, signer)) return skip();
+            core.setOutput('signer', signer);
+            core.setOutput('allowed', 'true');
+
       - name: Check who opened the PR
+        if: github.repository != 'aletheia-works/.github'
         id: check
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
@@ -90,14 +153,48 @@ jobs:
 
   plan:
     name: OpenTofu Plan
+    timeout-minutes: ${{ github.repository == 'aletheia-works/.github' && 15 || 360 }}
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
     needs: authorize
     if: needs.authorize.outputs.allowed == 'true'
+    outputs:
+      failure_attempt: ${{ steps.publish.outputs.failure_attempt }}
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: ${{ inputs.working_directory }}
 
     steps:
+      - name: Recheck authorized head before checkout
+        if: github.repository == 'aletheia-works/.github'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          OWNER_SIGNER: ${{ needs.authorize.outputs.signer }}
+        with:
+          github-token: ${{ secrets.TF_TOKEN_GITHUB }}
+          script: |
+            const event = context.payload.pull_request;
+            const signer = process.env.OWNER_SIGNER;
+            if (!signer) throw new Error('Missing authorized owner');
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: event.number });
+            let member;
+            try {
+              ({ data: member } = await github.rest.orgs.getMembershipForUser({ org: context.repo.owner, username: signer }));
+            } catch (error) {
+              if (error.status === 404) throw new Error('The authorized owner changed before Plan; start a fresh run for the current head');
+              throw error;
+            }
+            if (pr.state !== 'open' || pr.base?.ref !== 'main' ||
+                pr.base?.repo?.full_name !== 'aletheia-works/.github' ||
+                pr.head?.sha !== event.head.sha || pr.head.repo?.full_name !== event.head.repo?.full_name ||
+                pr.user?.login?.toLowerCase() !== signer.toLowerCase() ||
+                member.state !== 'active' || member.role !== 'admin' || member.user?.login?.toLowerCase() !== signer.toLowerCase()) {
+              throw new Error('The authorized PR or owner changed before Plan; start a fresh run for the current head');
+            }
+
       # An earlier apply may have mutated remote resources before its
       # encrypted state could be published. Refuse stale-state operations
       # until an owner has reconciled the recorded state and marker.
@@ -120,13 +217,21 @@ jobs:
               await github.rest.actions.listRepoVariables({ ...repo, per_page: 1 });
               return;
             }
-            throw new Error(`${name} indicates an unresolved apply (run ${runId}). If the run is still active, wait for it to finish and re-run this plan. Never clear a marker while an apply is active; if it remains afterward, disable and drain the module apply and backup callers before editing the marker or pointer. Follow the Interrupted apply section of the module README for owner reconciliation.`);
+            throw new Error(`${name} indicates an unresolved apply (run ${runId}). If the run is still active, wait for it to finish and rerun the latest Plan for this module and current head. Never clear a marker while an apply is active; if it remains afterward, disable and drain the module apply and backup callers before editing the marker or pointer. Follow the Interrupted apply section of the module README for owner reconciliation.`);
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           allow-unsafe-pr-checkout: true
+          persist-credentials: false
+
+      - name: Verify checked-out owner head
+        if: github.repository == 'aletheia-works/.github'
+        working-directory: ${{ github.workspace }}
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
 
       - name: Setup OpenTofu
         uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
@@ -191,7 +296,7 @@ jobs:
           ARTIFACT: ${{ inputs.state_artifact_name }}
           MODULE_DIR: ${{ inputs.working_directory }}
         run: |
-          echo "::error::${VARIABLE} points at run ${RUN_ID}, but its ${ARTIFACT} artifact could not be downloaded. Refusing to continue with an empty state. Re-run this job if the download failed transiently; if the artifact is confirmed lost, disable and drain the module apply and backup callers before recovery imports; follow the module README, then rebuild the state of ${MODULE_DIR} by dispatching the Seed Terraform State workflow with start_from_empty_state=true and expected_recovery_source equal to the current run-id repository variable; disable both after the first import. Import every remaining resource in a fresh run."
+          echo "::error::${VARIABLE} points at run ${RUN_ID}, but its ${ARTIFACT} artifact could not be downloaded. Refusing to continue with an empty state. Rerun the latest Plan for this module and current head if the download failed transiently; if the artifact is confirmed lost, disable and drain the module apply and backup callers before recovery imports; follow the module README, then rebuild the state of ${MODULE_DIR} by dispatching the Seed Terraform State workflow with start_from_empty_state=true and expected_recovery_source equal to the current run-id repository variable; disable both after the first import. Import every remaining resource in a fresh run."
           exit 1
 
       - name: Tofu Init
@@ -270,6 +375,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Post Plan to PR
+        id: publish
         if: |
           github.event_name == 'pull_request_target' ||
           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
@@ -282,6 +388,15 @@ jobs:
           PLAN_STATUS: ${{ steps.plan.outcome }}
         with:
           script: |
+            const local = context.repo.owner === 'aletheia-works' && context.repo.repo === '.github';
+            const event = context.payload.pull_request;
+            const current = async () => {
+              if (!local) return true;
+              const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: event.number });
+              return pr.state === 'open' && pr.base?.ref === 'main' && pr.head?.sha === event.head.sha &&
+                pr.head.repo?.full_name === event.head.repo?.full_name;
+            };
+            if (!(await current())) { core.notice('Skipping publication for a superseded PR head'); return; }
             const fs = require('fs');
             const planOutput = fs.readFileSync(process.env.PLAN_OUTPUT_PATH, 'utf8');
 
@@ -299,6 +414,33 @@ jobs:
             // Marker scoped by working_directory so one PR can carry plan
             // comments for multiple modules without collision.
             const marker = `<!-- tofu-plan:${workingDir} -->`;
+            const runNumber = process.env.GITHUB_RUN_NUMBER;
+            const runAttempt = process.env.GITHUB_RUN_ATTEMPT;
+            const caller = process.env.GITHUB_WORKFLOW_REF?.match(/^aletheia-works\/\.github\/\.github\/workflows\/([a-z0-9._-]+\.yml)@refs\/heads\/main$/)?.[1];
+            if (local && (!caller || !/^[1-9][0-9]*$/.test(runNumber ?? '') || !/^[1-9][0-9]*$/.test(runAttempt ?? ''))) {
+              throw new Error('Missing Plan caller or run ordering');
+            }
+            const runMarker = '<!-- tofu-plan-run:' + caller + ':' + runNumber + ':' + runAttempt + ' -->';
+            // Match the module in the known heading and last metadata block,
+            // not arbitrary Plan output; tolerate appended notes and CRLF.
+            const footer = c => {
+              const body = c.body?.replace(/\r\n/g, '\n') ?? '';
+              const module = body.match(/^## (?:📋 OpenTofu Plan Result \(`(infra\/(?:github-org|dotgithub))`\)|OpenTofu Plan Result \((infra\/(?:github-org|dotgithub))\))\n/)?.slice(1).find(Boolean);
+              if (!module) return null;
+              return [...body.matchAll(/(?:^|\n)<!-- tofu-plan:([^\s]+) -->(?:\n<!-- tofu-plan-failure:[^\n]+ -->)?(?:\n<!-- tofu-plan-run:([a-z0-9._-]+\.yml):([1-9][0-9]*):([1-9][0-9]*) -->)?(?=\n|$)/g)]
+                .filter(match => match[1] === module).at(-1) ?? null;
+            };
+            const newer = c => {
+              const match = footer(c);
+              return match?.[2] === caller && (BigInt(match[3]) > BigInt(runNumber) ||
+                (match[3] === runNumber && BigInt(match[4]) > BigInt(runAttempt)));
+            };
+            // Preserve a failed Plan posted by this exact run attempt. Earlier
+            // results (including a rerun of the same head) remain invalidatable.
+            const failureMarker = local && planStatus === 'failure'
+              ? `\n<!-- tofu-plan-failure:${workingDir}:${event.head.sha}:${context.runId}:${process.env.GITHUB_RUN_ATTEMPT} -->`
+              : '';
+            if (failureMarker) core.setOutput('failure_attempt', process.env.GITHUB_RUN_ATTEMPT);
 
             const body = `## 📋 OpenTofu Plan Result (\`${workingDir}\`)
 
@@ -319,28 +461,35 @@ jobs:
 
             ---
             *Triggered by: @${context.actor} | Planned head: ${context.payload.pull_request.head.sha}*
-            ${marker}
+            ${marker}${failureMarker}${local ? '\n' + runMarker : ''}
             `;
 
             // Update the existing bot comment for this module if one exists,
             // otherwise create a new one.
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-            });
-
-            const botComment = comments.find(c =>
-              c.user.type === 'Bot' && c.body.includes(marker)
+            const params = { ...context.repo, issue_number: context.issue.number };
+            const comments = local
+              ? await github.paginate(github.rest.issues.listComments, { ...params, per_page: 100 })
+              : (await github.rest.issues.listComments(params)).data;
+            const matches = comments.filter(c =>
+              local ? c.user?.login === 'github-actions[bot]' && footer(c)?.[1] === workingDir
+                : c.user.type === 'Bot' && c.body.includes(marker)
             );
+            if (local && matches.some(newer)) {
+              throw new Error('This Plan run was superseded; rerun the newest Plan workflow for this module and current head to refresh the PR result.');
+            }
+            const botComments = local ? matches : matches.slice(0, 1);
 
-            if (botComment) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: botComment.id,
-                body,
-              });
+            if (!(await current())) { core.notice('Skipping publication for a superseded PR head'); return; }
+            if (botComments.length > 0) {
+              for (const botComment of botComments) {
+                if (!(await current())) return;
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  comment_id: botComment.id,
+                  body,
+                });
+              }
             } else {
               await github.rest.issues.createComment({
                 owner: context.repo.owner,
@@ -353,3 +502,95 @@ jobs:
       - name: Fail if plan failed
         if: steps.plan.outcome != 'success'
         run: exit 1
+
+  report-unavailable:
+    name: Mark superseded or unavailable live Plan
+    needs: [authorize, plan]
+    if: >-
+      !cancelled() && github.repository == 'aletheia-works/.github' &&
+      needs.plan.result != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Invalidate prior live Plan comment
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          AUTHORIZED: ${{ needs.authorize.outputs.allowed }}
+          FAILURE_ATTEMPT: ${{ needs.plan.outputs.failure_attempt }}
+        with:
+          script: |
+            const event = context.payload.pull_request;
+            const module = process.env.WORKING_DIRECTORY;
+            if (context.eventName !== 'pull_request_target' || context.ref !== 'refs/heads/main' ||
+                !['infra/github-org', 'infra/dotgithub'].includes(module)) {
+              throw new Error('Unexpected local Plan status target');
+            }
+            const current = async () => {
+              const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: event.number });
+              return pr.state === 'open' && pr.base?.ref === 'main' && pr.head?.sha === event.head.sha &&
+                pr.head.repo?.full_name === event.head.repo?.full_name;
+            };
+            if (!(await current())) return;
+            const marker = '<!-- tofu-plan:' + module + ' -->';
+            const runNumber = process.env.GITHUB_RUN_NUMBER;
+            const runAttempt = process.env.GITHUB_RUN_ATTEMPT;
+            const caller = process.env.GITHUB_WORKFLOW_REF?.match(/^aletheia-works\/\.github\/\.github\/workflows\/([a-z0-9._-]+\.yml)@refs\/heads\/main$/)?.[1];
+            if ((!caller || !/^[1-9][0-9]*$/.test(runNumber ?? '') || !/^[1-9][0-9]*$/.test(runAttempt ?? ''))) {
+              throw new Error('Missing Plan caller or run ordering');
+            }
+            const runMarker = '<!-- tofu-plan-run:' + caller + ':' + runNumber + ':' + runAttempt + ' -->';
+            // Match the module in the known heading and last metadata block,
+            // not arbitrary Plan output; tolerate appended notes and CRLF.
+            const footer = c => {
+              const body = c.body?.replace(/\r\n/g, '\n') ?? '';
+              const module = body.match(/^## (?:📋 OpenTofu Plan Result \(`(infra\/(?:github-org|dotgithub))`\)|OpenTofu Plan Result \((infra\/(?:github-org|dotgithub))\))\n/)?.slice(1).find(Boolean);
+              if (!module) return null;
+              return [...body.matchAll(/(?:^|\n)<!-- tofu-plan:([^\s]+) -->(?:\n<!-- tofu-plan-failure:[^\n]+ -->)?(?:\n<!-- tofu-plan-run:([a-z0-9._-]+\.yml):([1-9][0-9]*):([1-9][0-9]*) -->)?(?=\n|$)/g)]
+                .filter(match => match[1] === module).at(-1) ?? null;
+            };
+            const newer = c => {
+              const match = footer(c);
+              return match?.[2] === caller && (BigInt(match[3]) > BigInt(runNumber) ||
+                (match[3] === runNumber && BigInt(match[4]) > BigInt(runAttempt)));
+            };
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number: event.number, per_page: 100,
+            });
+            // A reporter-only rerun retains the producing Plan job's output.
+            // The output identifies the producing attempt, not whether each
+            // comment write succeeded. Only its actual footer is preserved.
+            const attempt = process.env.FAILURE_ATTEMPT;
+            const failureMarker = /^[1-9][0-9]*$/.test(attempt ?? '')
+              ? '<!-- tofu-plan-failure:' + module + ':' + event.head.sha + ':' + context.runId + ':' + attempt + ' -->'
+              : null;
+            const matches = comments.filter(c => c.user?.login === 'github-actions[bot]' && footer(c)?.[1] === module);
+            if (matches.some(newer)) { core.notice('Skipping publication for an older Plan run'); return; }
+            const publishedFailure = failureMarker && marker + '\n' + failureMarker + '\n<!-- tofu-plan-run:' + caller + ':' + runNumber + ':' + attempt + ' -->';
+            const previous = matches.filter(c =>
+              !(process.env.AUTHORIZED === 'true' && publishedFailure && footer(c)?.[0].trim() === publishedFailure));
+            if (previous.length === 0) {
+              core.notice('No prior Plan comment to invalidate.');
+              return;
+            }
+            if (!(await current())) return;
+            const reason = process.env.AUTHORIZED === 'false'
+              ? 'Live Plan was skipped by the owner authorization gate.'
+              : 'Live Plan did not complete successfully. See the workflow run for details.';
+            const body = [
+              '## OpenTofu Plan Result (' + module + ')',
+              '',
+              '**Live Plan unavailable for this head.** ' + reason,
+              'Credential-free validation does not compute a live infrastructure Plan.',
+              '',
+              'Current head: ' + event.head.sha,
+              'Run: https://github.com/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId,
+              marker,
+              runMarker,
+            ].join('\n');
+            for (const comment of previous) {
+              if (!(await current())) return;
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: comment.id, body });
+            }

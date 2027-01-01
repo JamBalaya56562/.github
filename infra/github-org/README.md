@@ -38,6 +38,7 @@ local Apply callers use `terraform-apply-oidc.yml`.
 
 | File | Purpose |
 |---|---|
+| `.github/workflows/opentofu-validate.yml` | Credential-free formatting and validation for both local modules |
 | `.github/workflows/terraform-plan.yml` | Reusable — `tofu plan` + PR comment |
 | `.github/workflows/terraform-apply.yml` | Reusable PAT-based Apply for consumer repositories |
 | `.github/workflows/terraform-apply-oidc.yml` | Local-only reusable OIDC Apply + auto-filed failure issue |
@@ -97,8 +98,21 @@ go through the `seed-state.yml` dispatch workflow.
 
 ### Routine changes
 
-Edit the `.tf` files on a branch and open a PR. CI runs `tofu plan` and
-posts the diff as a PR comment; merging to `main` triggers
+Edit the `.tf` files on a branch and open a PR. The credential-free
+validation workflow checks formatting and configuration on every relevant PR.
+Live Plan and its PR comment run automatically only for a current head
+signed by the active organization Owner who opened the PR, from their own
+fork or this repository. If an autofix or another push changes the head,
+the Owner must sign the new head before live Plan runs again.
+Local Plan runs for each module and PR are queued without cancelling one
+another. Rerun the latest Plan for the current head after an overlapping
+Apply or other change. An older run cannot overwrite a newer published
+result; a publication rejected for that reason points to the latest run.
+Always confirm that the Plan job completed and its comment matches the
+current head. Treat cancelled or unpublished results as unverified.
+Dependabot-authored provider bumps receive credential-free validation
+only. If a live Plan is needed, open an Owner-signed replacement PR
+before allowing the bot PR to merge. Merging to `main` triggers
 `tofu apply` automatically. The initial no-change OIDC Apply and its
 automatic encrypted backup were verified before enabling normal changes.
 The production Environment remains in use without routine manual
@@ -264,9 +278,10 @@ no imports are needed, the verification plan. Keep apply and backup
 disabled; never clear the marker merely to retry an uncertain run. If any
 recovery import fails, stop and reconcile again before continuing.
 
-After recovery, open a temporary verification PR from current main
-with a documentation-only change under this module's directory (leave
-the OpenTofu configuration unchanged). Review the resulting Actions
+After recovery, the active organization Owner must open a temporary
+verification PR from current main with an Owner-signed head and a
+documentation-only change under this module's directory (leave the
+OpenTofu configuration unchanged). Review the resulting Actions
 plan for only expected remaining changes, not necessarily zero changes.
 Record the complete planned head shown in its PR plan comment. Before
 closing the temporary PR, check that it matches the current head using

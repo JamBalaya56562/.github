@@ -47,7 +47,7 @@ Repos under `aletheia-works/` consume the workflows in `.github/workflows/` via 
 
 The reusables are versioned. `release.yml` cuts a `vX.Y.Z` tag and a GitHub release whenever one of them changes on `main`, bumping major for a breaking change, minor for `feat`, patch for anything else. Callers pin `uses: aletheia-works/.github/.github/workflows/<name>.yml@<sha> # vX.Y.Z`; Dependabot follows the tag and moves the SHA and the comment together. A `# main` comment beside a SHA is one Dependabot can never update.
 
-A reusable workflow runs with the permissions its caller grants, so each caller job grants what the workflow's `permissions:` block lists.
+A reusable workflow runs with the permissions its caller grants, so each caller job grants the permissions required by the called workflow and its jobs.
 
 See [`infra/github-org/README.md`](./infra/github-org/README.md) for the org-state Terraform layout, [`infra/dotgithub/README.md`](./infra/dotgithub/README.md) for this `.github` repo's own settings, and each repo's own `infra/github/README.md` for per-repo settings.
 
